@@ -1,0 +1,680 @@
+-- std/numerics/tensor.truck — tensor storage and views (Logistics v1.8, roadmap §10)
+--
+-- A tensor is metadata (dims, strides, dtype) plus storage. Views describe a
+-- different shape or region of the SAME storage without copying elements:
+-- reshape (when the layout permits), transpose, dimension slicing and
+-- broadcast (stride 0). Materialization into contiguous storage is explicit
+-- (ten_materialize) so its cost is visible.
+--
+-- CONVENTION: every tensor is passed and written through ptr<Tensor> (the
+-- same pattern std/json uses for nodes) — tensors are 100+ bytes, and by-value
+-- record traffic is both slower and, for out-params, impossible. Views carry
+-- owns = 0 and must never be released; they cannot outlive their backing
+-- storage (create them in the owner's scope — the borrow-lifetime rules
+-- E031/E034 enforce this for locals).
+--
+-- Strides are in ELEMENTS. A broadcast dimension has stride 0.
+-- Element offsets are bounds-checked: violations print a message and
+-- exit(109).
+
+import "scalar.truck"
+import "../io.truck"
+import "../sys.truck"
+
+seal TEN_F64: int32 = 0i32
+seal TEN_F32: int32 = 1i32
+seal TEN_I32: int32 = 2i32
+seal TEN_I8: int32 = 3i32
+seal TEN_U8: int32 = 4i32
+
+record Tensor {
+  data: ptr<byte>,
+  dims: array<int, 4>,
+  strides: array<int, 4>,
+  rank: int,
+  dtype: int32,
+  nelem: int,
+  owns: int
+}
+
+-- Bytes per element for the supported dtypes.
+ship ten_itemsize(need dtype: int32) -> int {
+  check ALL {
+    "dtype == TEN_F64 or dtype == TEN_F32": dtype == TEN_F64 or dtype == TEN_F32
+    passed {
+      check ALL {
+        "dtype == TEN_F64": dtype == TEN_F64
+        passed {
+          deliver 8
+        }
+      }
+      deliver 4
+    }
+  }
+  check ALL {
+    "dtype == TEN_I32": dtype == TEN_I32
+    passed {
+      deliver 4
+    }
+  }
+  deliver 1
+}
+
+-- ------------------------------------------------------------- creation
+
+-- Allocate a zeroed contiguous 1-D tensor of nelem elements into *out
+-- (owned: release with ten_release when done).
+ship ten_new(need out: ptr<Tensor>, need dtype: int32, need nelem: int) -> void {
+  out^.data = nowhere
+  out^.dims[0] = nelem
+  out^.dims[1] = 0
+  out^.dims[2] = 0
+  out^.dims[3] = 0
+  out^.strides[0] = 1
+  out^.strides[1] = 0
+  out^.strides[2] = 0
+  out^.strides[3] = 0
+  out^.rank = 1
+  out^.dtype = dtype
+  out^.nelem = nelem
+  out^.owns = 1
+  seal bytes: int = nelem * dispatch ten_itemsize(dtype)
+  out^.data = dispatch math_align_zalloc(dispatch math_align_up(bytes, 64), 64)
+  check ALL {
+    "allocation failed": out^.data == nowhere
+    passed {
+      dispatch eprint("ten_new: allocation failed\n")
+      dispatch quit(109)
+    }
+  }
+  deliver
+}
+
+-- Borrowing 1-D view over an f64 slice into *out (no copy; do NOT release).
+ship ten_from_f64(need out: ptr<Tensor>, need xs: slice<float>) -> void {
+  dispatch ten_new(out, TEN_F64, 0)
+  out^.owns = 0
+  out^.data = convert ptr<byte>(xs.ptr)
+  out^.dims[0] = xs.len
+  out^.nelem = xs.len
+  deliver
+}
+
+-- Borrowing 1-D view over an f32 slice into *out (no copy; do NOT release).
+ship ten_from_f32(need out: ptr<Tensor>, need xs: slice<float32>) -> void {
+  dispatch ten_new(out, TEN_F32, 0)
+  out^.owns = 0
+  out^.data = convert ptr<byte>(xs.ptr)
+  out^.dims[0] = xs.len
+  out^.nelem = xs.len
+  deliver
+}
+
+-- Deep contiguous copy of any view into *out (follows strides; owned).
+ship ten_materialize(need t: ptr<Tensor>, need out: ptr<Tensor>) -> void {
+  dispatch ten_new(out, t^.dtype, t^.nelem)
+  cargo n0: int = t^.dims[0]
+  cargo n1: int = t^.dims[1]
+  cargo n2: int = t^.dims[2]
+  cargo n3: int = t^.dims[3]
+  -- inactive dimensions are size 0 in the record; iterate them as 1 so the
+  -- copy body always runs exactly nelem times
+  check ALL {
+    "rank < 2": t^.rank < 2
+    passed {
+      n1 = 1
+    }
+  }
+  check ALL {
+    "rank < 3": t^.rank < 3
+    passed {
+      n2 = 1
+    }
+  }
+  check ALL {
+    "rank < 4": t^.rank < 4
+    passed {
+      n3 = 1
+    }
+  }
+  out^.rank = t^.rank
+  out^.dims[0] = t^.dims[0]
+  out^.dims[1] = t^.dims[1]
+  out^.dims[2] = t^.dims[2]
+  out^.dims[3] = t^.dims[3]
+  out^.strides[0] = 1
+  out^.strides[1] = 0
+  out^.strides[2] = 0
+  out^.strides[3] = 0
+  check ALL {
+    "rank 2": t^.rank == 2
+    passed {
+      out^.strides[0] = t^.dims[1]
+      out^.strides[1] = 1
+    }
+  }
+  check ALL {
+    "rank 3": t^.rank == 3
+    passed {
+      out^.strides[0] = t^.dims[1] * t^.dims[2]
+      out^.strides[1] = t^.dims[2]
+      out^.strides[2] = 1
+    }
+  }
+  check ALL {
+    "rank 4": t^.rank == 4
+    passed {
+      out^.strides[0] = t^.dims[1] * t^.dims[2] * t^.dims[3]
+      out^.strides[1] = t^.dims[2] * t^.dims[3]
+      out^.strides[2] = t^.dims[3]
+      out^.strides[3] = 1
+    }
+  }
+  cargo off: int = 0
+  cargo i0: int = 0
+  until i0 >= n0 {
+    cargo i1: int = 0
+    until i1 >= n1 {
+      cargo i2: int = 0
+      until i2 >= n2 {
+        cargo i3: int = 0
+        until i3 >= n3 {
+          seal src: int = dispatch ten_offset(t, i0, i1, i2, i3)
+          dispatch ten_copy_elem(t, src, out, off)
+          off = off + 1
+          i3 = i3 + 1
+        }
+        i2 = i2 + 1
+      }
+      i1 = i1 + 1
+    }
+    i0 = i0 + 1
+  }
+  deliver
+}
+
+-- Deep copy (same as ten_materialize — the readable name for cloning).
+ship ten_clone(need t: ptr<Tensor>, need out: ptr<Tensor>) -> void {
+  dispatch ten_materialize(t, out)
+  deliver
+}
+
+-- Release an owned tensor's storage. Views (owns == 0) are no-ops.
+ship ten_release(need t: ptr<Tensor>) -> void {
+  -- views (owns == 0) are a true no-op: their storage belongs to someone
+  -- else, and the view record itself must stay usable
+  check ALL {
+    "t^.owns == 1": t^.owns == 1
+    passed {
+      drop t^.data
+      t^.data = nowhere
+      t^.owns = 0
+      t^.nelem = 0
+    }
+  }
+  deliver
+}
+
+-- ---------------------------------------------------------------- helpers
+
+ship ten_dim(need t: ptr<Tensor>, need d: int) -> int {
+  deliver t^.dims[d]
+}
+
+ship ten_stride(need t: ptr<Tensor>, need d: int) -> int {
+  deliver t^.strides[d]
+}
+
+-- True when the layout is the standard row-major contiguous one (so reshape
+-- views are free).
+ship ten_contiguous(need t: ptr<Tensor>) -> bool {
+  check ALL {
+    "rank >= 2": t^.rank >= 2
+    passed {
+      cargo expect: int = 1
+      cargo d: int = t^.rank
+      cargo ok: int = 1
+      until d >= 1 {
+        d = d - 1
+        check ALL {
+          "stride mismatch": t^.strides[d] != expect
+          passed {
+            ok = 0
+          }
+        }
+        expect = expect * t^.dims[d]
+      }
+      deliver ok == 1
+    }
+  }
+  check ALL {
+    "rank == 1": t^.rank == 1
+    passed {
+      deliver t^.strides[0] == 1 or t^.dims[0] == 1
+    }
+  }
+  deliver false
+}
+
+-- Internal helper: true when the tensor is NOT contiguous (used in view
+-- guards; a bare call inside a checklist condition breaks the parser).
+ship ten_not_contig(need t: ptr<Tensor>) -> bool {
+  check ALL {
+    "contiguous": dispatch ten_contiguous(t)
+    passed {
+      deliver false
+    }
+  }
+  deliver true
+}
+
+-- Element offset for indices (i0..i3); indices beyond the rank must be 0.
+-- Bounds-checked: violations exit(109).
+ship ten_offset(need t: ptr<Tensor>, need i0: int, need i1: int, need i2: int, need i3: int) -> int {
+  check ALL {
+    "i0 out of range": t^.rank >= 1 and (i0 < 0 or i0 >= t^.dims[0])
+    passed {
+      dispatch eprint("ten_offset: index 0 out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i1 out of range": t^.rank >= 2 and (i1 < 0 or i1 >= t^.dims[1])
+    passed {
+      dispatch eprint("ten_offset: index 1 out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i2 out of range": t^.rank >= 3 and (i2 < 0 or i2 >= t^.dims[2])
+    passed {
+      dispatch eprint("ten_offset: index 2 out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i3 out of range": t^.rank >= 4 and (i3 < 0 or i3 >= t^.dims[3])
+    passed {
+      dispatch eprint("ten_offset: index 3 out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i0 used beyond rank": t^.rank < 1 and i0 != 0
+    passed {
+      dispatch eprint("ten_offset: index 0 used beyond the rank\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i1 used beyond rank": t^.rank < 2 and i1 != 0
+    passed {
+      dispatch eprint("ten_offset: index 1 used beyond the rank\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i2 used beyond rank": t^.rank < 3 and i2 != 0
+    passed {
+      dispatch eprint("ten_offset: index 2 used beyond the rank\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "i3 used beyond rank": t^.rank < 4 and i3 != 0
+    passed {
+      dispatch eprint("ten_offset: index 3 used beyond the rank\n")
+      dispatch quit(109)
+    }
+  }
+  deliver t^.strides[0] * i0 + t^.strides[1] * i1 + t^.strides[2] * i2 + t^.strides[3] * i3
+}
+
+-- Copy one element between tensors of the SAME dtype (used by materialize).
+ship ten_copy_elem(need src: ptr<Tensor>, need soff: int, need dst: ptr<Tensor>, need doff: int) -> void {
+  check ALL {
+    "dtype mismatch": src^.dtype != dst^.dtype
+    passed {
+      dispatch eprint("ten_copy_elem: dtype mismatch\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "dtype == TEN_F64": src^.dtype == TEN_F64
+    passed {
+      seal sp: ptr<float> = convert ptr<float>(src^.data)
+      seal dp: ptr<float> = convert ptr<float>(dst^.data)
+      dp[doff] = sp[soff]
+      deliver
+    }
+  }
+  check ALL {
+    "dtype == TEN_F32": src^.dtype == TEN_F32
+    passed {
+      seal sp: ptr<float32> = convert ptr<float32>(src^.data)
+      seal dp: ptr<float32> = convert ptr<float32>(dst^.data)
+      dp[doff] = sp[soff]
+      deliver
+    }
+  }
+  check ALL {
+    "dtype == TEN_I32": src^.dtype == TEN_I32
+    passed {
+      seal sp: ptr<int32> = convert ptr<int32>(src^.data)
+      seal dp: ptr<int32> = convert ptr<int32>(dst^.data)
+      dp[doff] = sp[soff]
+      deliver
+    }
+  }
+  check ALL {
+    "dtype == TEN_I8": src^.dtype == TEN_I8
+    passed {
+      seal sp: ptr<int8> = convert ptr<int8>(src^.data)
+      seal dp: ptr<int8> = convert ptr<int8>(dst^.data)
+      dp[doff] = sp[soff]
+      deliver
+    }
+  }
+  seal sp: ptr<uint8> = convert ptr<uint8>(src^.data)
+  seal dp: ptr<uint8> = convert ptr<uint8>(dst^.data)
+  dp[doff] = sp[soff]
+  deliver
+}
+
+-- ------------------------------------------------------------------ views
+
+-- 1-D contiguous reshape view into *out (requires a contiguous layout).
+ship ten_view1(need t: ptr<Tensor>, need out: ptr<Tensor>) -> void {
+  check ALL {
+    "not contiguous": dispatch ten_not_contig(t)
+    passed {
+      dispatch eprint("ten_view1: tensor is not contiguous\n")
+      dispatch quit(109)
+    }
+  }
+  out^.data = t^.data
+  out^.dims[0] = t^.nelem
+  out^.dims[1] = 0
+  out^.dims[2] = 0
+  out^.dims[3] = 0
+  out^.strides[0] = 1
+  out^.strides[1] = 0
+  out^.strides[2] = 0
+  out^.strides[3] = 0
+  out^.rank = 1
+  out^.dtype = t^.dtype
+  out^.nelem = t^.nelem
+  out^.owns = 0
+  deliver
+}
+
+-- rows x cols contiguous reshape view into *out.
+ship ten_view2(need t: ptr<Tensor>, need rows: int, need cols: int, need out: ptr<Tensor>) -> void {
+  check ALL {
+    "not contiguous": dispatch ten_not_contig(t)
+    passed {
+      dispatch eprint("ten_view2: tensor is not contiguous\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "shape mismatch": rows * cols != t^.nelem
+    passed {
+      dispatch eprint("ten_view2: rows * cols != nelem\n")
+      dispatch quit(109)
+    }
+  }
+  out^.data = t^.data
+  out^.dims[0] = rows
+  out^.dims[1] = cols
+  out^.dims[2] = 0
+  out^.dims[3] = 0
+  out^.strides[0] = cols
+  out^.strides[1] = 1
+  out^.strides[2] = 0
+  out^.strides[3] = 0
+  out^.rank = 2
+  out^.dtype = t^.dtype
+  out^.nelem = t^.nelem
+  out^.owns = 0
+  deliver
+}
+
+-- Zero-copy 2-D transpose view into *out.
+ship ten_transpose2(need t: ptr<Tensor>, need out: ptr<Tensor>) -> void {
+  check ALL {
+    "not rank 2": t^.rank != 2
+    passed {
+      dispatch eprint("ten_transpose2: rank must be 2\n")
+      dispatch quit(109)
+    }
+  }
+  out^.data = t^.data
+  out^.dims[0] = t^.dims[1]
+  out^.dims[1] = t^.dims[0]
+  out^.dims[2] = 0
+  out^.dims[3] = 0
+  out^.strides[0] = t^.strides[1]
+  out^.strides[1] = t^.strides[0]
+  out^.strides[2] = 0
+  out^.strides[3] = 0
+  out^.rank = 2
+  out^.dtype = t^.dtype
+  out^.nelem = t^.nelem
+  out^.owns = 0
+  deliver
+}
+
+-- Zero-copy slice: dimension d narrowed to [lo, hi), written into *out.
+ship ten_slice_dim(need t: ptr<Tensor>, need d: int, need lo: int, need hi: int, need out: ptr<Tensor>) -> void {
+  check ALL {
+    "d out of range": d < 0 or d >= t^.rank
+    passed {
+      dispatch eprint("ten_slice_dim: dimension out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "range out of bounds": lo < 0 or hi > t^.dims[d] or lo >= hi
+    passed {
+      dispatch eprint("ten_slice_dim: range out of bounds\n")
+      dispatch quit(109)
+    }
+  }
+  out^.data = addr t^.data[(t^.strides[d] * lo) * dispatch ten_itemsize(t^.dtype)]
+  out^.dims[0] = t^.dims[0]
+  out^.dims[1] = t^.dims[1]
+  out^.dims[2] = t^.dims[2]
+  out^.dims[3] = t^.dims[3]
+  out^.dims[d] = hi - lo
+  out^.strides[0] = t^.strides[0]
+  out^.strides[1] = t^.strides[1]
+  out^.strides[2] = t^.strides[2]
+  out^.strides[3] = t^.strides[3]
+  out^.rank = t^.rank
+  out^.dtype = t^.dtype
+  out^.nelem = out^.dims[0] * out^.dims[1] * out^.dims[2] * out^.dims[3]
+  out^.owns = 0
+  deliver
+}
+
+-- Zero-copy broadcast view: dimension d (whose size must be 1) is expanded
+-- to size n with stride 0 — every index reads the same element. *out.
+ship ten_broadcast(need t: ptr<Tensor>, need d: int, need n: int, need out: ptr<Tensor>) -> void {
+  check ALL {
+    "d out of range": d < 0 or d >= t^.rank
+    passed {
+      dispatch eprint("ten_broadcast: dimension out of range\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "dim size != 1": t^.dims[d] != 1
+    passed {
+      dispatch eprint("ten_broadcast: dimension size must be 1\n")
+      dispatch quit(109)
+    }
+  }
+  out^.data = t^.data
+  out^.dims[0] = t^.dims[0]
+  out^.dims[1] = t^.dims[1]
+  out^.dims[2] = t^.dims[2]
+  out^.dims[3] = t^.dims[3]
+  out^.dims[d] = n
+  out^.strides[0] = t^.strides[0]
+  out^.strides[1] = t^.strides[1]
+  out^.strides[2] = t^.strides[2]
+  out^.strides[3] = t^.strides[3]
+  out^.strides[d] = 0
+  out^.rank = t^.rank
+  out^.dtype = t^.dtype
+  out^.nelem = out^.dims[0] * out^.dims[1] * out^.dims[2] * out^.dims[3]
+  out^.owns = 0
+  deliver
+}
+
+-- ---------------------------------------------------------------- get/set
+
+ship ten_get_f64(need t: ptr<Tensor>, need off: int) -> float {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_F64
+    passed {
+      dispatch eprint("ten_get_f64: dtype is not f64\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<float> = convert ptr<float>(t^.data)
+  deliver p[off]
+}
+
+ship ten_get_f32(need t: ptr<Tensor>, need off: int) -> float32 {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_F32
+    passed {
+      dispatch eprint("ten_get_f32: dtype is not f32\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<float32> = convert ptr<float32>(t^.data)
+  deliver p[off]
+}
+
+ship ten_get_i32(need t: ptr<Tensor>, need off: int) -> int32 {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_I32
+    passed {
+      dispatch eprint("ten_get_i32: dtype is not i32\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<int32> = convert ptr<int32>(t^.data)
+  deliver p[off]
+}
+
+ship ten_get_i8(need t: ptr<Tensor>, need off: int) -> int8 {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_I8
+    passed {
+      dispatch eprint("ten_get_i8: dtype is not i8\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<int8> = convert ptr<int8>(t^.data)
+  deliver p[off]
+}
+
+ship ten_get_u8(need t: ptr<Tensor>, need off: int) -> uint8 {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_U8
+    passed {
+      dispatch eprint("ten_get_u8: dtype is not u8\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<uint8> = convert ptr<uint8>(t^.data)
+  deliver p[off]
+}
+
+ship ten_set_f64(need t: ptr<Tensor>, need off: int, need v: float) -> void {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_F64
+    passed {
+      dispatch eprint("ten_set_f64: dtype is not f64\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<float> = convert ptr<float>(t^.data)
+  p[off] = v
+  deliver
+}
+
+ship ten_set_f32(need t: ptr<Tensor>, need off: int, need v: float32) -> void {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_F32
+    passed {
+      dispatch eprint("ten_set_f32: dtype is not f32\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<float32> = convert ptr<float32>(t^.data)
+  p[off] = v
+  deliver
+}
+
+ship ten_set_i32(need t: ptr<Tensor>, need off: int, need v: int32) -> void {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_I32
+    passed {
+      dispatch eprint("ten_set_i32: dtype is not i32\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<int32> = convert ptr<int32>(t^.data)
+  p[off] = v
+  deliver
+}
+
+ship ten_set_i8(need t: ptr<Tensor>, need off: int, need v: int8) -> void {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_I8
+    passed {
+      dispatch eprint("ten_set_i8: dtype is not i8\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<int8> = convert ptr<int8>(t^.data)
+  p[off] = v
+  deliver
+}
+
+ship ten_set_u8(need t: ptr<Tensor>, need off: int, need v: uint8) -> void {
+  check ALL {
+    "wrong dtype": t^.dtype != TEN_U8
+    passed {
+      dispatch eprint("ten_set_u8: dtype is not u8\n")
+      dispatch quit(109)
+    }
+  }
+  seal p: ptr<uint8> = convert ptr<uint8>(t^.data)
+  p[off] = v
+  deliver
+}
+
+-- 2-D convenience accessors (rank must be 2).
+ship ten_get2_f32(need t: ptr<Tensor>, need i: int, need j: int) -> float32 {
+  deliver dispatch ten_get_f32(t, dispatch ten_offset(t, i, j, 0, 0))
+}
+
+ship ten_set2_f32(need t: ptr<Tensor>, need i: int, need j: int, need v: float32) -> void {
+  dispatch ten_set_f32(t, dispatch ten_offset(t, i, j, 0, 0), v)
+  deliver
+}
+
+ship ten_get2_f64(need t: ptr<Tensor>, need i: int, need j: int) -> float {
+  deliver dispatch ten_get_f64(t, dispatch ten_offset(t, i, j, 0, 0))
+}
+
+ship ten_set2_f64(need t: ptr<Tensor>, need i: int, need j: int, need v: float) -> void {
+  dispatch ten_set_f64(t, dispatch ten_offset(t, i, j, 0, 0), v)
+  deliver
+}

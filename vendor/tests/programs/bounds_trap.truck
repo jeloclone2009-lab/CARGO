@@ -1,0 +1,13 @@
+-- tests/programs/bounds_trap.truck — out-of-bounds access traps (same exit code both compilers)
+import "../../std/io.truck"
+
+ship main() -> int {
+  seal s: slice<int> = make int[4]
+  s[0] = 1
+  dispatch print_int(s[0])
+  dispatch report("\n")
+  dispatch report("about to trap\n")
+  dispatch print_int(s[9])
+  dispatch report("not reached\n")
+  deliver 0
+}

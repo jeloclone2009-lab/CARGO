@@ -1,0 +1,657 @@
+-- src/core.truck — configuration, BPE tokenizer and shared helpers.
+--
+-- Everything in this file is independent of the CARGO recurrent architecture:
+-- the tokenizer maps text to token ids, and the config is a plain int32 record
+-- so it can be serialized without any float parsing.
+
+import "std/io.truck"
+import "std/str.truck"
+import "std/buf.truck"
+import "std/numerics/scalar.truck"
+import "util.truck"
+
+-- --------------------------------------------------------------- config
+
+-- All knobs are integers so a checkpoint can store the configuration as a
+-- flat int32 block. Rates that are naturally fractional are stored in
+-- per-mille (suffix _milli) or per-mille-of-epsilon (suffix _eps).
+record Config {
+  magic: int,
+  vocab: int,
+  embed: int,
+  fast: int,
+  med: int,
+  slow: int,
+  mem_cap: int,
+  mem_dim: int,
+  mem_topk: int,
+  mem_mode: int,       -- 0 = exact full scan, 1 = bounded recent window
+  mem_scan: int,       -- window size when mem_mode == 1
+  max_cycles: int,
+  min_cycles: int,
+  halt_tau: int,       -- per-mille: stop when p_stop >= halt_tau/1000
+  delta_eps: int,      -- per-mille: stop when mean |dZ| < delta_eps/1000
+  feedback: int,       -- 1 = refinement feedback enabled
+  cpw_mode: int,       -- inference precision mode 0..3
+  seq_len: int,
+  batch: int,
+  epochs: int,
+  lr_milli: int,       -- learning rate * 1000
+  clip_milli: int,     -- gradient clip norm * 1000
+  seed: int,
+  write_every: int,    -- write candidate every N tokens
+  novelty_milli: int,  -- write when 1 - max similarity >= novelty/1000
+  halt_weight_milli: int,
+  fb_scale_milli: int,
+  arch_version: int
+}
+
+seal CFG_MAGIC: int = 1128814143
+seal CFG_VERSION: int = 1
+seal CFG_FIELDS: int = 28
+
+ship config_default() -> Config {
+  deliver Config {
+    magic = CFG_MAGIC,
+    vocab = 0,
+    embed = 48,
+    fast = 48,
+    med = 64,
+    slow = 96,
+    mem_cap = 128,
+    mem_dim = 64,
+    mem_topk = 8,
+    mem_mode = 0,
+    mem_scan = 32,
+    max_cycles = 4,
+    min_cycles = 1,
+    halt_tau = 500,
+    delta_eps = 20,
+    feedback = 1,
+    cpw_mode = 3,
+    seq_len = 64,
+    batch = 1,
+    epochs = 1,
+    lr_milli = 5,
+    clip_milli = 1000,
+    seed = 12345,
+    write_every = 1,
+    novelty_milli = 100,
+    halt_weight_milli = 10,
+    fb_scale_milli = 250,
+    arch_version = CFG_VERSION
+  }
+}
+
+-- Config sanity: dimensions positive, cycles bounded, vocabulary large enough
+-- for the four reserved ids. (A BPE-trained vocab is always >= 260; the small
+-- synthetic vocabularies used by the unit tests bypass the tokenizer.)
+ship config_valid(need c: Config) -> bool {
+  deliver c.magic == CFG_MAGIC and c.arch_version == CFG_VERSION and
+         c.vocab >= 4 and c.embed > 0 and c.fast > 0 and c.med > 0 and c.slow > 0 and
+         c.mem_cap > 0 and c.mem_dim > 0 and c.mem_topk > 0 and c.mem_topk <= c.mem_cap and
+         c.max_cycles >= 1 and c.min_cycles >= 1 and c.min_cycles <= c.max_cycles and
+         c.halt_tau >= 0 and c.halt_tau <= 1000 and c.seq_len > 0 and c.batch > 0 and
+         c.lr_milli > 0 and c.clip_milli > 0 and c.cpw_mode >= 0 and c.cpw_mode <= 3
+}
+
+-- Serialize as: magic, field count, then every field in record order.
+ship config_push(need buf: transit_mut slice<byte>, need off: int, need c: Config) -> int {
+  dispatch push_i32(buf, off, c.magic)
+  dispatch push_i32(buf, off + 4, CFG_FIELDS)
+  dispatch push_i32(buf, off + 8, c.vocab)
+  dispatch push_i32(buf, off + 12, c.embed)
+  dispatch push_i32(buf, off + 16, c.fast)
+  dispatch push_i32(buf, off + 20, c.med)
+  dispatch push_i32(buf, off + 24, c.slow)
+  dispatch push_i32(buf, off + 28, c.mem_cap)
+  dispatch push_i32(buf, off + 32, c.mem_dim)
+  dispatch push_i32(buf, off + 36, c.mem_topk)
+  dispatch push_i32(buf, off + 40, c.mem_mode)
+  dispatch push_i32(buf, off + 44, c.mem_scan)
+  dispatch push_i32(buf, off + 48, c.max_cycles)
+  dispatch push_i32(buf, off + 52, c.min_cycles)
+  dispatch push_i32(buf, off + 56, c.halt_tau)
+  dispatch push_i32(buf, off + 60, c.delta_eps)
+  dispatch push_i32(buf, off + 64, c.feedback)
+  dispatch push_i32(buf, off + 68, c.cpw_mode)
+  dispatch push_i32(buf, off + 72, c.seq_len)
+  dispatch push_i32(buf, off + 76, c.batch)
+  dispatch push_i32(buf, off + 80, c.epochs)
+  dispatch push_i32(buf, off + 84, c.lr_milli)
+  dispatch push_i32(buf, off + 88, c.clip_milli)
+  dispatch push_i32(buf, off + 92, c.seed)
+  dispatch push_i32(buf, off + 96, c.write_every)
+  dispatch push_i32(buf, off + 100, c.novelty_milli)
+  dispatch push_i32(buf, off + 104, c.halt_weight_milli)
+  dispatch push_i32(buf, off + 108, c.fb_scale_milli)
+  dispatch push_i32(buf, off + 112, c.arch_version)
+  deliver 116
+}
+
+ship config_bytes() -> int {
+  deliver 8 + CFG_FIELDS * 4
+}
+
+ship push_i32(need buf: transit_mut slice<byte>, need off: int, need v: int) -> void {
+  buf[off] = convert byte(v band 255)
+  buf[off + 1] = convert byte((v shr 8) band 255)
+  buf[off + 2] = convert byte((v shr 16) band 255)
+  buf[off + 3] = convert byte((v shr 24) band 255)
+  deliver
+}
+
+ship read_i32(need buf: transit slice<byte>, need off: int) -> int {
+  seal b0: int = convert int(buf[off])
+  seal b1: int = convert int(buf[off + 1])
+  seal b2: int = convert int(buf[off + 2])
+  seal b3: int = convert int(buf[off + 3])
+  cargo v: int = b0 bor (b1 shl 8) bor (b2 shl 16) bor (b3 shl 24)
+  check ALL {
+    "negative": (b3 band 128) != 0
+    passed { v = v bor (0 - 4294967296) }
+  }
+  deliver v
+}
+
+ship config_read(need buf: transit slice<byte>, need off: int, need ok: ptr<int>) -> Config {
+  cargo c: Config = dispatch config_default()
+  check ALL {
+    "magic": dispatch read_i32(buf, off) == CFG_MAGIC
+    passed { }
+    failed { ok^ = 0 }
+  }
+  check ALL {
+    "fields": dispatch read_i32(buf, off + 4) == CFG_FIELDS
+    passed { }
+    failed { ok^ = 0 }
+  }
+  c.vocab = dispatch read_i32(buf, off + 8)
+  c.embed = dispatch read_i32(buf, off + 12)
+  c.fast = dispatch read_i32(buf, off + 16)
+  c.med = dispatch read_i32(buf, off + 20)
+  c.slow = dispatch read_i32(buf, off + 24)
+  c.mem_cap = dispatch read_i32(buf, off + 28)
+  c.mem_dim = dispatch read_i32(buf, off + 32)
+  c.mem_topk = dispatch read_i32(buf, off + 36)
+  c.mem_mode = dispatch read_i32(buf, off + 40)
+  c.mem_scan = dispatch read_i32(buf, off + 44)
+  c.max_cycles = dispatch read_i32(buf, off + 48)
+  c.min_cycles = dispatch read_i32(buf, off + 52)
+  c.halt_tau = dispatch read_i32(buf, off + 56)
+  c.delta_eps = dispatch read_i32(buf, off + 60)
+  c.feedback = dispatch read_i32(buf, off + 64)
+  c.cpw_mode = dispatch read_i32(buf, off + 68)
+  c.seq_len = dispatch read_i32(buf, off + 72)
+  c.batch = dispatch read_i32(buf, off + 76)
+  c.epochs = dispatch read_i32(buf, off + 80)
+  c.lr_milli = dispatch read_i32(buf, off + 84)
+  c.clip_milli = dispatch read_i32(buf, off + 88)
+  c.seed = dispatch read_i32(buf, off + 92)
+  c.write_every = dispatch read_i32(buf, off + 96)
+  c.novelty_milli = dispatch read_i32(buf, off + 100)
+  c.halt_weight_milli = dispatch read_i32(buf, off + 104)
+  c.fb_scale_milli = dispatch read_i32(buf, off + 108)
+  c.arch_version = dispatch read_i32(buf, off + 112)
+  check ALL {
+    "valid": dispatch config_valid(c)
+    passed { }
+    failed { ok^ = 0 }
+  }
+  deliver c
+}
+
+-- ------------------------------------------------------------- tokenizer
+--
+-- Byte-level Byte Pair Encoding. Token ids:
+--   0 PAD, 1 UNK (reserved, never produced), 2 BOS, 3 EOS,
+--   4..259 the 256 raw byte values,
+--   260 + i the token produced by merge i: (merges[2i], merges[2i+1]) -> new.
+--
+-- The byte string of every token is stored in one blob; toff[id] .. toff[id+1]
+-- is its half-open byte range. Special tokens own zero-length strings. Because
+-- every raw byte is a token, encoding is total: no text can fail to round trip.
+
+record Vocab {
+  n: int,              -- 260 + n_merges
+  n_merges: int,
+  merges: slice<int>,  -- 2 * n_merges entries
+  toks: slice<byte>,   -- blob with the bytes of every token id >= 4
+  toff: slice<int>     -- n + 1 offsets into the blob
+}
+
+ship vocab_new() -> ptr<Vocab> {
+  seal v: ptr<Vocab> = make Vocab
+  v^.n = 260
+  v^.n_merges = 0
+  v^.merges = dispatch alloc_i32(2)
+  v^.toks = dispatch alloc_bytes(256)
+  v^.toff = dispatch alloc_i32(261)
+  cargo b: int = 0
+  until b >= 256 {
+    v^.toks[b] = convert byte(b)
+    v^.toff[4 + b] = b
+    b = b + 1
+  }
+  v^.toff[260] = 256
+  deliver v
+}
+
+-- Build the full table (blob + offsets) from merge rules. The byte string of
+-- merge token 260+m is the concatenation of its two parts, which always have
+-- smaller ids and are therefore already resolved.
+ship vocab_from_merges(need merges: slice<int>, need n_merges: int) -> ptr<Vocab> {
+  seal lens: slice<int> = dispatch alloc_i32(260 + n_merges)
+  cargo b: int = 0
+  until b >= 256 {
+    lens[4 + b] = 1
+    b = b + 1
+  }
+  cargo total: int = 256
+  cargo m: int = 0
+  until m >= n_merges {
+    seal a: int = merges[2 * m]
+    seal bb: int = merges[2 * m + 1]
+    lens[260 + m] = lens[a] + lens[bb]
+    total = total + lens[260 + m]
+    m = m + 1
+  }
+  seal v: ptr<Vocab> = make Vocab
+  v^.n_merges = n_merges
+  v^.n = 260 + n_merges
+  v^.merges = merges
+  v^.toff = dispatch alloc_i32(262 + n_merges)
+  v^.toks = dispatch alloc_bytes(total + 1)
+  cargo off: int = 0
+  cargo i: int = 0
+  until i >= 4 {
+    v^.toff[i] = 0
+    i = i + 1
+  }
+  i = 0
+  until i >= 256 {
+    v^.toff[4 + i] = off
+    v^.toks[off] = convert byte(i)
+    off = off + 1
+    i = i + 1
+  }
+  v^.toff[260] = off
+  m = 0
+  until m >= n_merges {
+    seal id: int = 260 + m
+    seal a: int = merges[2 * m]
+    seal bb: int = merges[2 * m + 1]
+    dispatch memcpy(addr v^.toks[v^.toff[id]], addr v^.toks[v^.toff[a]], lens[a])
+    dispatch memcpy(addr v^.toks[v^.toff[id] + lens[a]], addr v^.toks[v^.toff[bb]], lens[bb])
+    v^.toff[id + 1] = v^.toff[id] + lens[id]
+    m = m + 1
+  }
+  drop lens
+  deliver v
+}
+
+-- Train merge rules on a text sample with the classic greedy BPE loop:
+-- repeatedly replace the most frequent adjacent token pair by a fresh token.
+-- Counts are maintained incrementally with exact local updates, so each round
+-- costs one pass over the sequence instead of a full recount:
+--   own pair        (a,b)   loses one instance
+--   left neighbour  (L,a)   becomes (L,c)
+--   right neighbour (b,R)   becomes (c,R)
+-- Adjacent occurrences of a pair with a == b overlap; the right-neighbour rule
+-- already removes the overlapped instance, so the books stay balanced.
+-- `want` is an upper bound; training stops early when the best pair occurs
+-- fewer than twice. `budget` is that upper bound. Delivers a fully built Vocab.
+ship bpe_train(need text: str, need budget: int) -> ptr<Vocab> {
+  seal v_max: int = 260 + budget
+  seal seq: slice<int> = dispatch alloc_i32(text.len + 1)
+  cargo len: int = text.len
+  cargo i: int = 0
+  until i >= len {
+    seq[i] = 4 + convert int(text.ptr[i])
+    i = i + 1
+  }
+  -- pair frequency table indexed by a * v_max + b, plus the list of pairs
+  -- that have been seen at least once (entries with count 0 are skipped)
+  seal pc: slice<int> = dispatch alloc_i32(v_max * v_max)
+  seal plist: slice<int> = dispatch alloc_i32(3 * len + 64)
+  cargo pn: int = 0
+  i = 0
+  until i + 1 >= len {
+    seal idx: int = seq[i] * v_max + seq[i + 1]
+    check ALL {
+      "fresh pair": pc[idx] == 0
+      passed {
+        plist[pn] = idx
+        pn = pn + 1
+      }
+    }
+    pc[idx] = pc[idx] + 1
+    i = i + 1
+  }
+  seal merges: slice<int> = dispatch alloc_i32(2 * budget + 2)
+  cargo nm: int = 0
+  cargo stop: int = 0
+  until stop == 1 or nm >= budget {
+    -- most frequent pair; first-in-list order breaks ties deterministically
+    cargo best: int = 0 - 1
+    cargo bestc: int = 0
+    cargo k: int = 0
+    until k >= pn {
+      seal c: int = pc[plist[k]]
+      check ALL {
+        "better": c > bestc
+        passed {
+          bestc = c
+          best = plist[k]
+        }
+      }
+      k = k + 1
+    }
+    cargo go: int = 0
+    check ALL {
+      "exhausted": bestc >= 2
+      passed { go = 1 }
+      failed { stop = 1 }
+    }
+    check ALL {
+      "apply": go == 1
+      passed {
+        seal aa: int = best / v_max
+        seal bb: int = best % v_max
+        seal cc: int = 260 + nm
+        merges[2 * nm] = aa
+        merges[2 * nm + 1] = bb
+        cargo i2: int = 0
+        cargo w: int = 0
+        until i2 >= len {
+          check ALL {
+            "occurrence": i2 + 1 < len and seq[i2] == aa and seq[i2 + 1] == bb
+            passed {
+              check ALL {
+                "left": w > 0
+                passed {
+                  seal L: int = seq[w - 1]
+                  pc[L * v_max + aa] = pc[L * v_max + aa] - 1
+                  seal ci: int = L * v_max + cc
+                  check ALL {
+                    "fresh left": pc[ci] == 0
+                    passed {
+                      plist[pn] = ci
+                      pn = pn + 1
+                    }
+                  }
+                  pc[ci] = pc[ci] + 1
+                }
+              }
+              pc[best] = pc[best] - 1
+              check ALL {
+                "right": i2 + 2 < len
+                passed {
+                  seal R: int = seq[i2 + 2]
+                  pc[bb * v_max + R] = pc[bb * v_max + R] - 1
+                  seal ci2: int = cc * v_max + R
+                  check ALL {
+                    "fresh right": pc[ci2] == 0
+                    passed {
+                      plist[pn] = ci2
+                      pn = pn + 1
+                    }
+                  }
+                  pc[ci2] = pc[ci2] + 1
+                }
+              }
+              seq[w] = cc
+              w = w + 1
+              i2 = i2 + 2
+            }
+            failed {
+              seq[w] = seq[i2]
+              w = w + 1
+              i2 = i2 + 1
+            }
+          }
+        }
+        len = w
+        nm = nm + 1
+      }
+    }
+  }
+  seal v: ptr<Vocab> = dispatch vocab_from_merges(merges, nm)
+  deliver v
+}
+
+-- Encode text into ids: BOS (optional), merged byte tokens, EOS. The merges
+-- are applied in training order with an in-place compaction pass per rule;
+-- the write index never passes the read index, so one buffer suffices.
+-- Delivers an exact-length slice.
+ship vocab_encode(need v: ptr<Vocab>, need text: str, need add_bos: int) -> slice<int> {
+  seal seq: slice<int> = dispatch alloc_i32(text.len + 2)
+  cargo k: int = 0
+  cargo start: int = 0
+  check ALL {
+    "bos": add_bos == 1
+    passed {
+      seq[0] = 2
+      k = 1
+      start = 1
+    }
+  }
+  cargo i: int = 0
+  until i >= text.len {
+    seq[k] = 4 + convert int(text.ptr[i])
+    k = k + 1
+    i = i + 1
+  }
+  cargo m: int = 0
+  until m >= v^.n_merges {
+    seal aa: int = v^.merges[2 * m]
+    seal bb: int = v^.merges[2 * m + 1]
+    seal cc: int = 260 + m
+    cargo i2: int = start
+    cargo w: int = start
+    until i2 >= k {
+      check ALL {
+        "occurrence": i2 + 1 < k and seq[i2] == aa and seq[i2 + 1] == bb
+        passed {
+          seq[w] = cc
+          w = w + 1
+          i2 = i2 + 2
+        }
+        failed {
+          seq[w] = seq[i2]
+          w = w + 1
+          i2 = i2 + 1
+        }
+      }
+    }
+    k = w
+    m = m + 1
+  }
+  seq[k] = 3
+  k = k + 1
+  seal out: slice<int> = dispatch alloc_i32(k)
+  dispatch copy_i32(out, seq, k)
+  drop seq
+  deliver out
+}
+
+-- Decode ids to text; special ids are skipped except EOS which stops output.
+ship vocab_decode(need v: ptr<Vocab>, need ids: slice<int>, need n: int) -> str {
+  cargo total: int = 0
+  cargo i: int = 0
+  until i >= n {
+    seal id: int = ids[i]
+    check ALL {
+      "eos": id == 3
+      passed { i = n }
+      failed {
+        check ALL {
+          "token": id >= 4 and id < v^.n
+          passed { total = total + v^.toff[id + 1] - v^.toff[id] }
+        }
+      }
+    }
+    i = i + 1
+  }
+  seal out: slice<byte> = dispatch alloc_bytes(total + 1)
+  cargo k: int = 0
+  i = 0
+  until i >= n {
+    seal id: int = ids[i]
+    check ALL {
+      "eos copy": id == 3
+      passed { i = n }
+      failed {
+        check ALL {
+          "token copy": id >= 4 and id < v^.n
+          passed {
+            seal tl: int = v^.toff[id + 1] - v^.toff[id]
+            dispatch memcpy(addr out[k], addr v^.toks[v^.toff[id]], tl)
+            k = k + tl
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  out[k] = 0
+  deliver str { ptr = out.ptr, len = k }
+}
+
+-- Serialize: n, n_merges, then the merge rules. Token byte strings are rebuilt
+-- from the rules on load, so the blob is not stored.
+ship vocab_push(need buf: slice<byte>, need off: int, need v: ptr<Vocab>) -> int {
+  dispatch push_i32(buf, off, v^.n)
+  dispatch push_i32(buf, off + 4, v^.n_merges)
+  cargo i: int = 0
+  until i >= 2 * v^.n_merges {
+    dispatch push_i32(buf, off + 8 + 4 * i, v^.merges[i])
+    i = i + 1
+  }
+  deliver 8 + 8 * v^.n_merges
+}
+
+ship vocab_bytes(need n: int) -> int {
+  cargo nm: int = 0
+  check ALL {
+    "has merges": n >= 260
+    passed { nm = n - 260 }
+  }
+  deliver 8 + 8 * nm
+}
+
+ship vocab_read(need buf: slice<byte>, need off: int, need ok: ptr<int>) -> ptr<Vocab> {
+  cargo n: int = dispatch read_i32(buf, off)
+  cargo nm: int = 0
+  check ALL {
+    "n range": n >= 260 and n <= 260 + 65536
+    passed { nm = dispatch read_i32(buf, off + 4) }
+    failed { ok^ = 0 }
+  }
+  seal merges: slice<int> = dispatch alloc_i32(2 * nm + 2)
+  cargo i: int = 0
+  until i >= nm {
+    seal a: int = dispatch read_i32(buf, off + 8 + 8 * i)
+    seal bb: int = dispatch read_i32(buf, off + 12 + 8 * i)
+    check ALL {
+      "merge ids": a >= 4 and a < 260 + i and bb >= 4 and bb < 260 + i
+      passed { }
+      failed { ok^ = 0 }
+    }
+    merges[2 * i] = a
+    merges[2 * i + 1] = bb
+    i = i + 1
+  }
+  check ALL {
+    "usable": ok^ == 1
+    passed { }
+    failed { deliver dispatch vocab_new() }
+  }
+  seal v: ptr<Vocab> = dispatch vocab_from_merges(merges, nm)
+  deliver v
+}
+
+-- -------------------------------------------------- standalone tokenizer file
+--
+-- "CARGOB01" | vocab block. Used by `cargo bpe` and `--vocab` at train time so
+-- a tokenizer can be trained once and reused.
+
+ship vocab_save_file(need path: str, need v: ptr<Vocab>) -> int {
+  seal sz: int = 8 + dispatch vocab_bytes(v^.n)
+  seal buf: slice<byte> = dispatch alloc_bytes(sz)
+  buf[0] = 'C'
+  buf[1] = 'A'
+  buf[2] = 'R'
+  buf[3] = 'G'
+  buf[4] = 'O'
+  buf[5] = 'B'
+  buf[6] = '0'
+  buf[7] = '1'
+  dispatch vocab_push(buf, 8, v)
+  seal data: str = str { ptr = buf.ptr, len = sz }
+  seal rc: int = dispatch write_file(path, data)
+  drop buf
+  deliver rc
+}
+
+-- Delivers nowhere when the file is missing or malformed.
+ship vocab_load_file(need path: str) -> ptr<Vocab> {
+  seal text: str = dispatch read_file(path)
+  check ALL {
+    "read": text.ptr == nowhere
+    passed { deliver nowhere }
+  }
+  seal buf: slice<byte> = dispatch alloc_bytes(text.len)
+  dispatch memcpy(buf.ptr, text.ptr, text.len)
+  dispatch str_drop(text)
+  cargo ok: int = 1
+  check ALL {
+    "magic": buf[0] == 'C' and buf[1] == 'A' and buf[2] == 'R' and buf[3] == 'G' and
+             buf[4] == 'O' and buf[5] == 'B' and buf[6] == '0' and buf[7] == '1'
+    passed { }
+    failed { ok = 0 }
+  }
+  check ALL {
+    "fits": ok == 1 and text.len >= 8 + dispatch vocab_bytes(dispatch read_i32(buf, 8))
+    passed { }
+    failed { ok = 0 }
+  }
+  cargo v: ptr<Vocab> = nowhere
+  check ALL {
+    "parse": ok == 1
+    passed { v = dispatch vocab_read(buf, 8, addr ok) }
+  }
+  check ALL {
+    "parsed": ok == 1
+    passed { }
+    failed { v = nowhere }
+  }
+  drop buf
+  deliver v
+}
+
+-- ------------------------------------------------------------ text corpus
+
+-- A tiny synthetic language used when no corpus file is supplied. It has
+-- deterministic local structure and a long-range dependency, so a small model
+-- can drive the loss down without pretending to learn natural language.
+ship synthetic_corpus(need sentences: int) -> str {
+  cargo b: StrBuf = dispatch buf_new()
+  cargo i: int = 0
+  until i >= sentences {
+    dispatch buf_push_str(addr b, "the cargo ship left the port and the crane loaded the containers ")
+    check ALL {
+      "every third": (i % 3) == 0
+      passed {
+        dispatch buf_push_str(addr b, "with care ")
+      }
+    }
+    dispatch buf_push_str(addr b, "before dawn ")
+    i = i + 1
+  }
+  seal view: str = dispatch buf_finish(addr b)
+  seal copy: slice<byte> = dispatch alloc_bytes(view.len + 1)
+  dispatch memcpy(copy.ptr, view.ptr, view.len)
+  dispatch buf_free(addr b)
+  deliver str { ptr = copy.ptr, len = view.len }
+}

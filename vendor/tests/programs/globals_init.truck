@@ -1,0 +1,43 @@
+-- tests/programs/globals_init.truck — global init order and cross references
+import "../../std/io.truck"
+
+record Config {
+  name: str,
+  size: int
+}
+
+cargo base: int = 10
+cargo derived: int = base * 3
+cargo label: str = "cfg"
+cargo cfg: Config = Config { name = label, size = derived }
+cargo items: slice<int> = make int[4]
+cargo fval: float = 2.5
+
+ship get() -> int {
+  deliver derived
+}
+
+cargo viafn: int = dispatch get() * 2
+
+ship main() -> int {
+  dispatch print_int(base)
+  dispatch report("\n")
+  dispatch print_int(derived)
+  dispatch report("\n")
+  dispatch report(label)
+  dispatch report("\n")
+  dispatch report(cfg.name)
+  dispatch report(" ")
+  dispatch print_int(cfg.size)
+  dispatch report("\n")
+  items[0] = base
+  items[3] = derived
+  dispatch print_int(items[0] + items[3])
+  dispatch report("\n")
+  dispatch print_int(viafn)
+  dispatch report("\n")
+  dispatch printf("%f\n".ptr, fval)
+  deliver 0
+}
+
+extern ship printf(need f: ptr<byte>, need v: float) -> int32

@@ -1,0 +1,4 @@
+-- E001: unknown type name
+ship main() -> void {
+  cargo x: frob = 1
+}

@@ -1,0 +1,6 @@
+-- E033: a plain copy is an alias; dropping it would double-free the owner's resource
+ship main() -> void {
+  cargo xs: slice<int> = make int[2]
+  cargo ys: slice<int> = xs
+  drop ys
+}

@@ -1,0 +1,1535 @@
+-- src/model.truck — CARGO: Contextual Associative Recurrent Graph Organizer.
+--
+-- Three sequential routes per token:
+--   FAST   F_k = g_f * F_{t-1} + (1-g_f) * c_f,   gates from E, F_{t-1}, Q_k
+--   MEDIUM M_k = g_m * M_{t-1} + (1-g_m) * c_m,   gates from F_k, M_{t-1}
+--   SLOW   S_k = g_s * S_{t-1} + (1-g_s) * c_s,   gates from M_k, S_{t-1}, R_t
+--
+-- Each route is a compact gated recurrent unit with two fused gate blocks
+-- (update gate g, candidate c). The same matrices are reused by every
+-- refinement cycle, so extra depth costs no parameters.
+--
+-- Adaptive refinement: cycle 1 is mandatory; further cycles run while the
+-- halting unit says so (bounded by max_cycles). The feedback Q_k is a linear
+-- projection of the previous cycle's SLOW state. Persistent states are
+-- committed exactly once per token, after the last accepted cycle.
+--
+-- Warehouse Memory: a bounded key/value store with associative retrieval,
+-- selective writes and usage/age eviction. Writes are deferred until after
+-- the backward pass so retrieved values stay stable for gradients.
+--
+-- Backpropagation: analytic gradients through every executed cycle, through
+-- the memory query and through the consolidation/output heads. Truncated BPTT
+-- is applied by the caller (state gradients are dropped at chunk boundaries).
+
+import "std/io.truck"
+import "std/str.truck"
+import "std/numerics/scalar.truck"
+import "util.truck"
+import "core.truck"
+import "cpw.truck"
+
+-- ---------------------------------------------------------------- layout
+
+record Layout {
+  emb: int,
+  fwx: int, fwh: int, fwq: int, fb: int,
+  mwx: int, mwh: int, mb: int,
+  swx: int, swh: int, swr: int, sb: int,
+  cwf: int, cwm: int, cws: int, cwr: int, cb: int,
+  ow: int, ob: int,
+  hw: int, hb: int,
+  mq: int, mv: int,
+  fbw: int, fbb: int,
+  total: int
+}
+
+ship layout_build(need c: Config) -> Layout {
+  seal E: int = c.embed
+  seal F: int = c.fast
+  seal M: int = c.med
+  seal S: int = c.slow
+  seal V: int = c.vocab
+  seal D: int = c.mem_dim
+  cargo l: Layout = Layout {
+    emb = 0,
+    fwx = 0, fwh = 0, fwq = 0, fb = 0,
+    mwx = 0, mwh = 0, mb = 0,
+    swx = 0, swh = 0, swr = 0, sb = 0,
+    cwf = 0, cwm = 0, cws = 0, cwr = 0, cb = 0,
+    ow = 0, ob = 0,
+    hw = 0, hb = 0,
+    mq = 0, mv = 0,
+    fbw = 0, fbb = 0,
+    total = 0
+  }
+  cargo p: int = 0
+  l.emb = p
+  p = p + V * E
+  l.fwx = p
+  p = p + 2 * F * E
+  l.fwh = p
+  p = p + 2 * F * F
+  l.fwq = p
+  p = p + 2 * F * F
+  l.fb = p
+  p = p + 2 * F
+  l.mwx = p
+  p = p + 2 * M * F
+  l.mwh = p
+  p = p + 2 * M * M
+  l.mb = p
+  p = p + 2 * M
+  l.swx = p
+  p = p + 2 * S * M
+  l.swh = p
+  p = p + 2 * S * S
+  l.swr = p
+  p = p + 2 * S * D
+  l.sb = p
+  p = p + 2 * S
+  l.cwf = p
+  p = p + S * F
+  l.cwm = p
+  p = p + S * M
+  l.cws = p
+  p = p + S * S
+  l.cwr = p
+  p = p + S * D
+  l.cb = p
+  p = p + S
+  l.ow = p
+  p = p + V * S
+  l.ob = p
+  p = p + V
+  l.hw = p
+  p = p + S
+  l.hb = p
+  p = p + 1
+  l.mq = p
+  p = p + D * M
+  l.mv = p
+  p = p + D * S
+  l.fbw = p
+  p = p + F * S
+  l.fbb = p
+  p = p + F
+  l.total = p
+  deliver l
+}
+
+-- ------------------------------------------------------------------ memory
+
+record Mem {
+  cap: int,
+  dim: int,
+  topk: int,
+  mode: int,
+  scan: int,
+  keys: slice<float32>,
+  vals: slice<float32>,
+  usage: slice<int>,
+  age: slice<int>,
+  used: slice<int>,
+  recent: slice<int>,
+  recent_n: int,
+  n: int,
+  clock: int
+}
+
+-- Initialize a memory table in place. Records that own slices are written
+-- through pointers: returning them by value can lose field contents.
+ship mem_init(need mem: ptr<Mem>, need cap: int, need dim: int, need topk: int,
+              need mode: int, need scan: int) -> void {
+  mem^.cap = cap
+  mem^.dim = dim
+  mem^.topk = topk
+  mem^.mode = mode
+  mem^.scan = scan
+  mem^.keys = dispatch alloc_f32(cap * dim)
+  mem^.vals = dispatch alloc_f32(cap * dim)
+  mem^.usage = dispatch alloc_i32(cap)
+  mem^.age = dispatch alloc_i32(cap)
+  mem^.used = dispatch alloc_i32(cap)
+  mem^.recent = dispatch alloc_i32(scan)
+  mem^.recent_n = 0
+  mem^.n = 0
+  mem^.clock = 0
+  cargo i: int = 0
+  until i >= cap * dim {
+    mem^.keys[i] = 0.0
+    mem^.vals[i] = 0.0
+    i = i + 1
+  }
+  i = 0
+  until i >= cap {
+    mem^.usage[i] = 0
+    mem^.age[i] = 0
+    mem^.used[i] = 0
+    i = i + 1
+  }
+  deliver
+}
+
+ship mem_reset(need mem: ptr<Mem>) -> void {
+  cargo i: int = 0
+  until i >= mem^.cap {
+    mem^.usage[i] = 0
+    mem^.age[i] = 0
+    mem^.used[i] = 0
+    i = i + 1
+  }
+  i = 0
+  until i >= mem^.cap * mem^.dim {
+    mem^.keys[i] = 0.0
+    mem^.vals[i] = 0.0
+    i = i + 1
+  }
+  mem^.n = 0
+  mem^.recent_n = 0
+  mem^.clock = 0
+  deliver
+}
+
+-- Scaled dot-product score between a query and one stored key. The scale
+-- 1/sqrt(dim) keeps scores comparable across widths; the gradient of this
+-- score is exactly scale * key, which the backward pass relies on.
+ship mem_score(need mem: ptr<Mem>, need q: slice<float32>, need qoff: int, need slot: int) -> float32 {
+  seal base: int = slot * mem^.dim
+  seal dot: float32 = dispatch dotf(q, qoff, mem^.keys, base, mem^.dim)
+  deliver dot * dispatch rsqrtf(mem^.dim)
+}
+
+-- Cosine similarity (used by the non-differentiable write policy only).
+ship mem_similarity(need mem: ptr<Mem>, need q: slice<float32>, need qoff: int, need slot: int) -> float32 {
+  seal base: int = slot * mem^.dim
+  seal dot: float32 = dispatch dotf(q, qoff, mem^.keys, base, mem^.dim)
+  seal nq: float32 = dispatch norm2(q, qoff, mem^.dim)
+  seal nk: float32 = dispatch norm2(mem^.keys, base, mem^.dim)
+  seal denom: float32 = nq * nk
+  check ALL {
+    "denom > 0": denom > 0.0000001
+    passed { deliver dot / denom }
+  }
+  deliver 0.0
+}
+
+-- Retrieve the top-k entries for a query. Fills r (dim), a (topk) and idx
+-- (topk); delivers the number of entries found.
+ship mem_retrieve(need mem: ptr<Mem>, need q: slice<float32>, need qoff: int,
+                  need r: slice<float32>, need roff: int,
+                  need a: slice<float32>, need aoff: int,
+                  need idx: slice<int>, need ioff: int) -> int {
+  cargo i: int = 0
+  until i >= mem^.dim {
+    r[roff + i] = 0.0
+    i = i + 1
+  }
+  cargo cnt: int = 0
+  cargo j: int = 0
+  cargo slots: int = mem^.cap
+  check ALL {
+    "windowed": mem^.mode == 1
+    passed {
+      slots = mem^.scan
+      check ALL {
+        "fewer recent": mem^.recent_n < slots
+        passed { slots = mem^.recent_n }
+      }
+    }
+  }
+  until j >= slots {
+    cargo slot: int = j
+    check ALL {
+      "windowed": mem^.mode == 1
+      passed {
+        -- most recent first, walking the ring backwards
+        cargo p: int = mem^.recent_n - 1 - j
+        check ALL {
+          "p < 0": p < 0
+          passed { p = 0 - p }
+        }
+        slot = mem^.recent[p % mem^.scan]
+      }
+    }
+    check ALL {
+      "slot used": mem^.used[slot] == 1
+      passed {
+        seal s: float32 = dispatch mem_score(mem, q, qoff, slot)
+        check ALL {
+          "room": cnt < mem^.topk
+          passed {
+            a[aoff + cnt] = s
+            idx[ioff + cnt] = slot
+            cnt = cnt + 1
+          }
+          failed {
+            check ALL {
+              "better than worst": s > a[aoff + cnt - 1]
+              passed {
+                a[aoff + cnt - 1] = s
+                idx[ioff + cnt - 1] = slot
+              }
+            }
+          }
+        }
+        -- keep the top-k array sorted descending (insertion step)
+        cargo k: int = cnt - 1
+        until k <= 0 {
+          check ALL {
+            "out of order": a[aoff + k] > a[aoff + k - 1]
+            passed {
+              seal ts: float32 = a[aoff + k]
+              a[aoff + k] = a[aoff + k - 1]
+              a[aoff + k - 1] = ts
+              seal ti: int = idx[ioff + k]
+              idx[ioff + k] = idx[ioff + k - 1]
+              idx[ioff + k - 1] = ti
+            }
+            failed { k = 0 }
+          }
+          k = k - 1
+        }
+        -- usage accounting (state only, outside gradients)
+        mem^.usage[slot] = mem^.usage[slot] + 1
+        mem^.age[slot] = mem^.clock
+      }
+    }
+    j = j + 1
+  }
+  check ALL {
+    "none": cnt == 0
+    passed { deliver 0 }
+  }
+  -- softmax over the selected scores
+  cargo k2: int = 0
+  cargo mx: float32 = a[aoff]
+  until k2 >= cnt {
+    check ALL {
+      "max": a[aoff + k2] > mx
+      passed { mx = a[aoff + k2] }
+    }
+    k2 = k2 + 1
+  }
+  cargo sum: float32 = 0.0
+  k2 = 0
+  until k2 >= cnt {
+    seal e: float32 = dispatch expf(a[aoff + k2] - mx)
+    a[aoff + k2] = e
+    sum = sum + e
+    k2 = k2 + 1
+  }
+  check ALL {
+    "sum > 0": sum > 0.0
+    passed {
+      k2 = 0
+      until k2 >= cnt {
+        a[aoff + k2] = a[aoff + k2] / sum
+        seal base: int = idx[ioff + k2] * mem^.dim
+        cargo d: int = 0
+        until d >= mem^.dim {
+          r[roff + d] = r[roff + d] + a[aoff + k2] * mem^.vals[base + d]
+          d = d + 1
+        }
+        k2 = k2 + 1
+      }
+    }
+  }
+  deliver cnt
+}
+
+-- Novelty of a key against the current store: 1 - max cosine similarity.
+ship mem_novelty(need mem: ptr<Mem>, need key: slice<float32>, need koff: int) -> float32 {
+  cargo best: float32 = convert float32(0.0 - 2.0)
+  cargo j: int = 0
+  until j >= mem^.cap {
+    check ALL {
+      "used": mem^.used[j] == 1
+      passed {
+        seal s: float32 = dispatch mem_similarity(mem, key, koff, j)
+        check ALL {
+          "better": s > best
+          passed { best = s }
+        }
+      }
+    }
+    j = j + 1
+  }
+  check ALL {
+    "empty": mem^.n == 0
+    passed { deliver 1.0 }
+  }
+  deliver 1.0 - best
+}
+
+-- Write key/value into the store, evicting the least useful entry when full.
+-- The eviction score favours entries that are rarely used and old.
+ship mem_write(need mem: ptr<Mem>, need key: slice<float32>, need koff: int,
+               need val: slice<float32>, need voff: int) -> int {
+  cargo slot: int = 0 - 1
+  check ALL {
+    "has room": mem^.n < mem^.cap
+    passed {
+      slot = mem^.n
+      mem^.n = mem^.n + 1
+    }
+    failed {
+      cargo worst: int = 0
+      cargo worst_score: int = 0
+      cargo j: int = 0
+      until j >= mem^.cap {
+        -- lower is more evictable: usage dominates, age breaks ties
+        cargo sc: int = mem^.usage[j] * 16 - (mem^.clock - mem^.age[j])
+        check ALL {
+          "first": j == 0
+          passed {
+            worst = j
+            worst_score = sc
+          }
+          failed {
+            check ALL {
+              "worse": sc < worst_score
+              passed {
+                worst = j
+                worst_score = sc
+              }
+            }
+          }
+        }
+        j = j + 1
+      }
+      slot = worst
+    }
+  }
+  check ALL {
+    "slot": slot >= 0 and slot < mem^.cap
+    passed {
+      cargo d: int = 0
+      until d >= mem^.dim {
+        mem^.keys[slot * mem^.dim + d] = key[koff + d]
+        mem^.vals[slot * mem^.dim + d] = val[voff + d]
+        d = d + 1
+      }
+      mem^.used[slot] = 1
+      mem^.usage[slot] = 1
+      mem^.age[slot] = mem^.clock
+      mem^.recent[mem^.recent_n % mem^.scan] = slot
+      mem^.recent_n = mem^.recent_n + 1
+    }
+  }
+  deliver slot
+}
+
+-- ------------------------------------------------------------------ model
+
+record Model {
+  cfg: Config,
+  lay: Layout,
+  w: slice<float32>,
+  g: slice<float32>,
+  optm: slice<float32>,
+  optv: slice<float32>,
+  cpw: slice<Cpw>,
+  step: int,
+  seed: int,
+  f: slice<float32>,
+  med: slice<float32>,
+  s: slice<float32>,
+  z: slice<float32>,
+  mem: Mem,
+  -- inference scratch
+  emb: slice<float32>,
+  q: slice<float32>,
+  pre: slice<float32>,
+  r: slice<float32>,
+  logits: slice<float32>,
+  probs: slice<float32>,
+  -- backward scratch
+  df: slice<float32>,
+  dm: slice<float32>,
+  ds: slice<float32>,
+  dz: slice<float32>,
+  dpre: slice<float32>,
+  dq: slice<float32>,
+  dr: slice<float32>,
+  dtmp: slice<float32>,
+  mk: slice<float32>,
+  dcar_f: slice<float32>,
+  dcar_m: slice<float32>,
+  dcar_s: slice<float32>,
+  -- retrieval scratch
+  ra: slice<float32>,
+  ri: slice<int>,
+  rq: slice<float32>
+}
+
+-- Allocate the model on the heap and fill every field in place.
+ship model_new(need cfg: Config) -> ptr<Model> {
+  seal lay: Layout = dispatch layout_build(cfg)
+  seal n: int = lay.total
+  seal E: int = cfg.embed
+  seal F: int = cfg.fast
+  seal M: int = cfg.med
+  seal S: int = cfg.slow
+  seal V: int = cfg.vocab
+  seal D: int = cfg.mem_dim
+  seal K: int = cfg.max_cycles
+  seal mp: ptr<Model> = make Model
+  mp^.cfg = cfg
+  mp^.lay = lay
+  mp^.w = dispatch alloc_f32(n)
+  mp^.g = dispatch alloc_f32(n)
+  mp^.optm = dispatch alloc_f32(n)
+  mp^.optv = dispatch alloc_f32(n)
+  mp^.cpw = dispatch alloc_cpw(n)
+  mp^.f = dispatch alloc_f32(F)
+  mp^.med = dispatch alloc_f32(M)
+  mp^.s = dispatch alloc_f32(S)
+  mp^.z = dispatch alloc_f32(S)
+  dispatch mem_init(addr mp^.mem, cfg.mem_cap, D, cfg.mem_topk, cfg.mem_mode, cfg.mem_scan)
+  mp^.emb = dispatch alloc_f32(E)
+  mp^.q = dispatch alloc_f32(F)
+  -- pre/dpre hold 2*F, 2*M and 2*S gate|candidate blocks: size for the widest
+  -- route, which is not always the slow one (e.g. med > slow)
+  mp^.pre = dispatch alloc_f32(2 * dispatch widest(F, M, S))
+  mp^.r = dispatch alloc_f32(D)
+  mp^.logits = dispatch alloc_f32(V)
+  mp^.probs = dispatch alloc_f32(V)
+  mp^.mk = dispatch alloc_f32(D)
+  mp^.df = dispatch alloc_f32(F)
+  mp^.dm = dispatch alloc_f32(M)
+  mp^.ds = dispatch alloc_f32(S)
+  mp^.dz = dispatch alloc_f32(S)
+  mp^.dpre = dispatch alloc_f32(2 * dispatch widest(F, M, S))
+  mp^.dq = dispatch alloc_f32(F)
+  mp^.dr = dispatch alloc_f32(D)
+  mp^.dtmp = dispatch alloc_f32(S)
+  mp^.dcar_f = dispatch alloc_f32(F)
+  mp^.dcar_m = dispatch alloc_f32(M)
+  mp^.dcar_s = dispatch alloc_f32(S)
+  mp^.ra = dispatch alloc_f32(cfg.mem_topk)
+  mp^.ri = dispatch alloc_i32(cfg.mem_topk)
+  mp^.rq = dispatch alloc_f32(D)
+  mp^.step = 0
+  mp^.seed = cfg.seed
+  cargo i: int = 0
+  until i >= n {
+    mp^.w[i] = 0.0
+    mp^.g[i] = 0.0
+    mp^.optm[i] = 0.0
+    mp^.optv[i] = 0.0
+    mp^.cpw[i] = dispatch cpw_zero()
+    i = i + 1
+  }
+  deliver mp
+}
+
+ship model_free(need m: ptr<Model>) -> void {
+  drop m^.w
+  drop m^.g
+  drop m^.optm
+  drop m^.optv
+  drop m^.cpw
+  drop m^.f
+  drop m^.med
+  drop m^.s
+  drop m^.z
+  drop m^.mem.keys
+  drop m^.mem.vals
+  drop m^.mem.usage
+  drop m^.mem.age
+  drop m^.mem.used
+  drop m^.mem.recent
+  drop m^.emb
+  drop m^.q
+  drop m^.pre
+  drop m^.r
+  drop m^.logits
+  drop m^.probs
+  drop m^.df
+  drop m^.dm
+  drop m^.ds
+  drop m^.dz
+  drop m^.dpre
+  drop m^.dq
+  drop m^.dr
+  drop m^.dtmp
+  drop m^.mk
+  drop m^.dcar_f
+  drop m^.dcar_m
+  drop m^.dcar_s
+  drop m^.ra
+  drop m^.ri
+  drop m^.rq
+  deliver
+}
+
+-- Reset only the recurrent states; the memory contents are kept.
+ship model_reset_states_only(need m: ptr<Model>) -> void {
+  cargo i: int = 0
+  until i >= m^.cfg.fast {
+    m^.f[i] = 0.0
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.cfg.med {
+    m^.med[i] = 0.0
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.cfg.slow {
+    m^.s[i] = 0.0
+    m^.z[i] = 0.0
+    i = i + 1
+  }
+  deliver
+}
+
+-- Reset the recurrent state and the memory to zeros.
+ship model_reset_state(need m: ptr<Model>) -> void {
+  cargo i: int = 0
+  until i >= m^.cfg.fast {
+    m^.f[i] = 0.0
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.cfg.med {
+    m^.med[i] = 0.0
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.cfg.slow {
+    m^.s[i] = 0.0
+    m^.z[i] = 0.0
+    i = i + 1
+  }
+  dispatch mem_reset(addr m^.mem)
+  deliver
+}
+
+-- Xavier-style uniform initialization: r = 1/sqrt(fan_in).
+ship model_init(need m: ptr<Model>) -> void {
+  seal lay: Layout = m^.lay
+  seal E: int = m^.cfg.embed
+  seal F: int = m^.cfg.fast
+  seal M: int = m^.cfg.med
+  seal S: int = m^.cfg.slow
+  seal V: int = m^.cfg.vocab
+  seal D: int = m^.cfg.mem_dim
+  cargo seed: int = m^.cfg.seed
+  check ALL {
+    "seed zero": seed == 0
+    passed { seed = 1 }
+  }
+  m^.seed = seed
+  dispatch fill_uniform(m^.w, lay.emb, V * E, 0.1, addr seed)
+  dispatch fill_uniform(m^.w, lay.fwx, 2 * F * E, dispatch rsqrtf(E), addr seed)
+  dispatch fill_uniform(m^.w, lay.fwh, 2 * F * F, dispatch rsqrtf(F), addr seed)
+  dispatch fill_uniform(m^.w, lay.fwq, 2 * F * F, dispatch rsqrtf(F), addr seed)
+  dispatch fill_uniform(m^.w, lay.mwx, 2 * M * F, dispatch rsqrtf(F), addr seed)
+  dispatch fill_uniform(m^.w, lay.mwh, 2 * M * M, dispatch rsqrtf(M), addr seed)
+  dispatch fill_uniform(m^.w, lay.swx, 2 * S * M, dispatch rsqrtf(M), addr seed)
+  dispatch fill_uniform(m^.w, lay.swh, 2 * S * S, dispatch rsqrtf(S), addr seed)
+  dispatch fill_uniform(m^.w, lay.swr, 2 * S * D, dispatch rsqrtf(D), addr seed)
+  dispatch fill_uniform(m^.w, lay.cwf, S * F, dispatch rsqrtf(F), addr seed)
+  dispatch fill_uniform(m^.w, lay.cwm, S * M, dispatch rsqrtf(M), addr seed)
+  dispatch fill_uniform(m^.w, lay.cws, S * S, dispatch rsqrtf(S), addr seed)
+  dispatch fill_uniform(m^.w, lay.cwr, S * D, dispatch rsqrtf(D), addr seed)
+  dispatch fill_uniform(m^.w, lay.ow, V * S, dispatch rsqrtf(S), addr seed)
+  dispatch fill_uniform(m^.w, lay.mq, D * M, dispatch rsqrtf(M), addr seed)
+  dispatch fill_uniform(m^.w, lay.mv, D * S, dispatch rsqrtf(S), addr seed)
+  dispatch fill_uniform(m^.w, lay.fbw, F * S, dispatch rsqrtf(S), addr seed)
+  -- biases and halting weights start at zero
+  cargo i: int = 0
+  until i >= lay.total {
+    m^.optm[i] = 0.0
+    m^.optv[i] = 0.0
+    i = i + 1
+  }
+  m^.step = 0
+  dispatch model_reencode(m)
+  dispatch model_reset_state(m)
+  deliver
+}
+
+ship rsqrtf(need x: int) -> float32 {
+  deliver 1.0 / dispatch sqrtf(convert float32(x))
+}
+
+-- Largest of three route widths.
+ship widest(need a: int, need b: int, need c: int) -> int {
+  cargo w: int = a
+  check ALL {
+    "b wider": b > w
+    passed { w = b }
+  }
+  check ALL {
+    "c wider": c > w
+    passed { w = c }
+  }
+  deliver w
+}
+
+ship fill_uniform(need w: slice<float32>, need off: int, need n: int,
+                  need r: float32, need seed: ptr<int>) -> void {
+  cargo i: int = 0
+  until i >= n {
+    w[off + i] = dispatch rng_range(seed, 0.0 - r, r)
+    i = i + 1
+  }
+  deliver
+}
+
+-- Re-encode every logical weight from the float32 master copy into CPW.
+-- This is the single write-back step after an optimizer update.
+ship model_reencode(need m: ptr<Model>) -> void {
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    m^.cpw[i] = dispatch cpw_from_f32(m^.w[i])
+    i = i + 1
+  }
+  deliver
+}
+
+-- Decode CPW storage into the float32 working copy, honouring the precision
+-- mode. Done once per model load; hot loops never convert.
+ship model_decode_cpw(need m: ptr<Model>, need mode: int) -> void {
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    m^.w[i] = dispatch cpw_decode_mode(m^.cpw[i], mode)
+    i = i + 1
+  }
+  deliver
+}
+
+-- ------------------------------------------------------------------- tape
+
+record Tape {
+  T: int,
+  K: int,
+  tok: slice<int>,
+  emb: slice<float32>,
+  q: slice<float32>,
+  fg: slice<float32>,
+  fc: slice<float32>,
+  fv: slice<float32>,
+  mg: slice<float32>,
+  mc: slice<float32>,
+  mv: slice<float32>,
+  sg: slice<float32>,
+  sc: slice<float32>,
+  sv: slice<float32>,
+  z: slice<float32>,
+  pz: slice<float32>,
+  fp: slice<float32>,
+  mp: slice<float32>,
+  sp: slice<float32>,
+  rq: slice<float32>,
+  ra: slice<float32>,
+  ri: slice<int>,
+  wk: slice<float32>,
+  wv: slice<float32>,
+  rcnt: slice<int>,
+  wflag: slice<int>,
+  halt: slice<float32>,
+  delta: slice<float32>,
+  cycles: slice<int>,
+  logits: slice<float32>,
+  probs: slice<float32>,
+  loss: slice<float32>,
+  hl: slice<float32>
+}
+
+-- Allocate the activation tape on the heap and fill every field in place.
+ship tape_new(need T: int, need K: int, need c: Config) -> ptr<Tape> {
+  seal E: int = c.embed
+  seal F: int = c.fast
+  seal M: int = c.med
+  seal S: int = c.slow
+  seal D: int = c.mem_dim
+  seal V: int = c.vocab
+  seal tp: ptr<Tape> = make Tape
+  tp^.T = T
+  tp^.K = K
+  tp^.tok = dispatch alloc_i32(T)
+  tp^.emb = dispatch alloc_f32(T * E)
+  tp^.q = dispatch alloc_f32(T * K * F)
+  tp^.fg = dispatch alloc_f32(T * K * F)
+  tp^.fc = dispatch alloc_f32(T * K * F)
+  tp^.fv = dispatch alloc_f32(T * K * F)
+  tp^.mg = dispatch alloc_f32(T * K * M)
+  tp^.mc = dispatch alloc_f32(T * K * M)
+  tp^.mv = dispatch alloc_f32(T * K * M)
+  tp^.sg = dispatch alloc_f32(T * K * S)
+  tp^.sc = dispatch alloc_f32(T * K * S)
+  tp^.sv = dispatch alloc_f32(T * K * S)
+  tp^.z = dispatch alloc_f32(T * K * S)
+  tp^.pz = dispatch alloc_f32(T * S)
+  tp^.fp = dispatch alloc_f32(T * F)
+  tp^.mp = dispatch alloc_f32(T * M)
+  tp^.sp = dispatch alloc_f32(T * S)
+  tp^.rq = dispatch alloc_f32(T * D)
+  tp^.ra = dispatch alloc_f32(T * c.mem_topk)
+  tp^.ri = dispatch alloc_i32(T * c.mem_topk)
+  tp^.wk = dispatch alloc_f32(T * D)
+  tp^.wv = dispatch alloc_f32(T * D)
+  tp^.rcnt = dispatch alloc_i32(T)
+  tp^.wflag = dispatch alloc_i32(T)
+  tp^.halt = dispatch alloc_f32(T * K)
+  tp^.delta = dispatch alloc_f32(T * K)
+  tp^.cycles = dispatch alloc_i32(T)
+  tp^.logits = dispatch alloc_f32(T * V)
+  tp^.probs = dispatch alloc_f32(T * V)
+  tp^.loss = dispatch alloc_f32(T)
+  tp^.hl = dispatch alloc_f32(T)
+  deliver tp
+}
+
+ship tape_free(need tp: ptr<Tape>) -> void {
+  drop tp^.tok
+  drop tp^.emb
+  drop tp^.q
+  drop tp^.fg
+  drop tp^.fc
+  drop tp^.fv
+  drop tp^.mg
+  drop tp^.mc
+  drop tp^.mv
+  drop tp^.sg
+  drop tp^.sc
+  drop tp^.sv
+  drop tp^.z
+  drop tp^.pz
+  drop tp^.fp
+  drop tp^.mp
+  drop tp^.sp
+  drop tp^.rq
+  drop tp^.ra
+  drop tp^.ri
+  drop tp^.wk
+  drop tp^.wv
+  drop tp^.rcnt
+  drop tp^.wflag
+  drop tp^.halt
+  drop tp^.delta
+  drop tp^.cycles
+  drop tp^.logits
+  drop tp^.probs
+  drop tp^.loss
+  drop tp^.hl
+  deliver
+}
+
+-- ------------------------------------------------------- vector primitives
+
+ship vzero(need dst: slice<float32>, need off: int, need n: int) -> void {
+  cargo i: int = 0
+  until i >= n {
+    dst[off + i] = 0.0
+    i = i + 1
+  }
+  deliver
+}
+
+ship vcopy(need dst: slice<float32>, need doff: int,
+           need src: slice<float32>, need soff: int, need n: int) -> void {
+  cargo i: int = 0
+  until i >= n {
+    dst[doff + i] = src[soff + i]
+    i = i + 1
+  }
+  deliver
+}
+
+ship vadd(need dst: slice<float32>, need doff: int,
+          need src: slice<float32>, need soff: int, need n: int) -> void {
+  cargo i: int = 0
+  until i >= n {
+    dst[doff + i] = dst[doff + i] + src[soff + i]
+    i = i + 1
+  }
+  deliver
+}
+
+-- out[off ..] += W[woff ..] * x
+ship matvec_acc(need w: slice<float32>, need woff: int,
+                need x: slice<float32>, need xoff: int,
+                need out: slice<float32>, need ooff: int,
+                need rows: int, need cols: int) -> void {
+  cargo r: int = 0
+  until r >= rows {
+    cargo acc: float32 = 0.0
+    cargo c: int = 0
+    until c >= cols {
+      acc = acc + w[woff + r * cols + c] * x[xoff + c]
+      c = c + 1
+    }
+    out[ooff + r] = out[ooff + r] + acc
+    r = r + 1
+  }
+  deliver
+}
+
+-- out[off ..] += W[woff ..]^T * dy
+ship matvec_t_acc(need w: slice<float32>, need woff: int,
+                  need dy: slice<float32>, need yoff: int,
+                  need out: slice<float32>, need ooff: int,
+                  need rows: int, need cols: int) -> void {
+  cargo c: int = 0
+  until c >= cols {
+    cargo acc: float32 = 0.0
+    cargo r: int = 0
+    until r >= rows {
+      acc = acc + w[woff + r * cols + c] * dy[yoff + r]
+      r = r + 1
+    }
+    out[ooff + c] = out[ooff + c] + acc
+    c = c + 1
+  }
+  deliver
+}
+
+-- G[goff ..] += dy[yoff ..] * x[xoff ..]^T   (rows x cols)
+ship outer_acc(need g: slice<float32>, need goff: int,
+               need dy: slice<float32>, need yoff: int,
+               need x: slice<float32>, need xoff: int,
+               need rows: int, need cols: int) -> void {
+  cargo r: int = 0
+  until r >= rows {
+    seal yv: float32 = dy[yoff + r]
+    cargo c: int = 0
+    until c >= cols {
+      g[goff + r * cols + c] = g[goff + r * cols + c] + yv * x[xoff + c]
+      c = c + 1
+    }
+    r = r + 1
+  }
+  deliver
+}
+
+-- ----------------------------------------------------------------- forward
+
+-- Forward one token through every executed refinement cycle. Persistent
+-- states are committed once at the end.
+ship cargo_forward_token(need m: ptr<Model>, need tp: ptr<Tape>, need t: int, need tok: int) -> void {
+  seal cfg: Config = m^.cfg
+  seal lay: Layout = m^.lay
+  seal E: int = cfg.embed
+  seal F: int = cfg.fast
+  seal M: int = cfg.med
+  seal S: int = cfg.slow
+  seal D: int = cfg.mem_dim
+  seal V: int = cfg.vocab
+  seal K: int = cfg.max_cycles
+  seal fbscale: float32 = convert float32(cfg.fb_scale_milli) / convert float32(1000.0)
+  tp^.tok[t] = tok
+  dispatch vcopy(tp^.fp, t * F, m^.f, 0, F)
+  dispatch vcopy(tp^.mp, t * M, m^.med, 0, M)
+  dispatch vcopy(tp^.sp, t * S, m^.s, 0, S)
+  dispatch vcopy(tp^.pz, t * S, m^.z, 0, S)
+  dispatch vcopy(tp^.emb, t * E, m^.w, lay.emb + tok * E, E)
+
+  -- memory query from the persistent MEDIUM state
+  dispatch vzero(tp^.rq, t * D, D)
+  dispatch matvec_acc(m^.w, lay.mq, m^.med, 0, tp^.rq, t * D, D, M)
+  seal cnt: int = dispatch mem_retrieve(addr m^.mem, tp^.rq, t * D, m^.r, 0,
+                                        tp^.ra, t * cfg.mem_topk, tp^.ri, t * cfg.mem_topk)
+  tp^.rcnt[t] = cnt
+  check ALL {
+    "no memory": cnt == 0
+    passed { dispatch vzero(m^.r, 0, D) }
+  }
+
+  cargo k: int = 0
+  until k >= K {
+    seal ko: int = (t * K + k) * F
+    -- refinement feedback Q_k
+    dispatch vzero(tp^.q, ko, F)
+    check ALL {
+      "feedback on": cfg.feedback == 1 and k > 0
+      passed {
+        dispatch matvec_acc(m^.w, lay.fbw, tp^.sv, (t * K + k - 1) * S, tp^.q, ko, F, S)
+        cargo i: int = 0
+        until i >= F {
+          tp^.q[ko + i] = (tp^.q[ko + i] + m^.w[lay.fbb + i]) * fbscale
+          i = i + 1
+        }
+      }
+    }
+    -- FAST: pre = Wx E + Wh Fprev + Wq Q + b   (2F)
+    dispatch vzero(m^.pre, 0, 2 * F)
+    dispatch matvec_acc(m^.w, lay.fwx, tp^.emb, t * E, m^.pre, 0, 2 * F, E)
+    dispatch matvec_acc(m^.w, lay.fwh, m^.f, 0, m^.pre, 0, 2 * F, F)
+    dispatch matvec_acc(m^.w, lay.fwq, tp^.q, ko, m^.pre, 0, 2 * F, F)
+    cargo i: int = 0
+    until i >= 2 * F {
+      m^.pre[i] = m^.pre[i] + m^.w[lay.fb + i]
+      i = i + 1
+    }
+    seal fo: int = (t * K + k) * F
+    i = 0
+    until i >= F {
+      seal gf: float32 = dispatch sigmoid(m^.pre[i])
+      seal cf: float32 = dispatch tanhf(m^.pre[F + i])
+      tp^.fg[fo + i] = gf
+      tp^.fc[fo + i] = cf
+      tp^.fv[fo + i] = gf * m^.f[i] + (1.0 - gf) * cf
+      i = i + 1
+    }
+    -- MEDIUM
+    seal mo: int = (t * K + k) * M
+    dispatch vzero(m^.pre, 0, 2 * M)
+    dispatch matvec_acc(m^.w, lay.mwx, tp^.fv, fo, m^.pre, 0, 2 * M, F)
+    dispatch matvec_acc(m^.w, lay.mwh, m^.med, 0, m^.pre, 0, 2 * M, M)
+    i = 0
+    until i >= 2 * M {
+      m^.pre[i] = m^.pre[i] + m^.w[lay.mb + i]
+      i = i + 1
+    }
+    i = 0
+    until i >= M {
+      seal gm: float32 = dispatch sigmoid(m^.pre[i])
+      seal cm: float32 = dispatch tanhf(m^.pre[M + i])
+      tp^.mg[mo + i] = gm
+      tp^.mc[mo + i] = cm
+      tp^.mv[mo + i] = gm * m^.med[i] + (1.0 - gm) * cm
+      i = i + 1
+    }
+    -- SLOW (with retrieved memory context)
+    seal so: int = (t * K + k) * S
+    dispatch vzero(m^.pre, 0, 2 * S)
+    dispatch matvec_acc(m^.w, lay.swx, tp^.mv, mo, m^.pre, 0, 2 * S, M)
+    dispatch matvec_acc(m^.w, lay.swh, m^.s, 0, m^.pre, 0, 2 * S, S)
+    dispatch matvec_acc(m^.w, lay.swr, m^.r, 0, m^.pre, 0, 2 * S, D)
+    i = 0
+    until i >= 2 * S {
+      m^.pre[i] = m^.pre[i] + m^.w[lay.sb + i]
+      i = i + 1
+    }
+    i = 0
+    until i >= S {
+      seal gs: float32 = dispatch sigmoid(m^.pre[i])
+      seal cs: float32 = dispatch tanhf(m^.pre[S + i])
+      tp^.sg[so + i] = gs
+      tp^.sc[so + i] = cs
+      tp^.sv[so + i] = gs * m^.s[i] + (1.0 - gs) * cs
+      i = i + 1
+    }
+    -- consolidation Z_k = Wf F + Wm M + Ws S + Wr R + b
+    dispatch vzero(tp^.z, so, S)
+    dispatch matvec_acc(m^.w, lay.cwf, tp^.fv, fo, tp^.z, so, S, F)
+    dispatch matvec_acc(m^.w, lay.cwm, tp^.mv, mo, tp^.z, so, S, M)
+    dispatch matvec_acc(m^.w, lay.cws, tp^.sv, so, tp^.z, so, S, S)
+    dispatch matvec_acc(m^.w, lay.cwr, m^.r, 0, tp^.z, so, S, D)
+    i = 0
+    until i >= S {
+      tp^.z[so + i] = tp^.z[so + i] + m^.w[lay.cb + i]
+      i = i + 1
+    }
+    -- halting score and representation change
+    cargo hz: float32 = m^.w[lay.hb]
+    i = 0
+    until i >= S {
+      hz = hz + m^.w[lay.hw + i] * tp^.z[so + i]
+      i = i + 1
+    }
+    seal p: float32 = dispatch sigmoid(hz)
+    tp^.halt[t * K + k] = p
+    cargo base: int = t * S
+    check ALL {
+      "k > 0": k > 0
+      passed { base = (t * K + k - 1) * S }
+    }
+    seal dlt: float32 = dispatch mean_abs_diff(tp^.z, so, tp^.z, base, S)
+    tp^.delta[t * K + k] = dlt
+    tp^.cycles[t] = k + 1
+    -- adaptive stopping (deterministic under fixed state and config)
+    check ALL {
+      "must stop": k + 1 >= cfg.min_cycles and (p >= convert float32(cfg.halt_tau) / convert float32(1000.0) or dlt < convert float32(cfg.delta_eps) / convert float32(1000.0))
+      passed {
+        k = K
+      }
+      failed {
+        k = k + 1
+      }
+    }
+  }
+
+  -- commit persistent state exactly once
+  seal lastk: int = tp^.cycles[t] - 1
+  dispatch vcopy(m^.f, 0, tp^.fv, (t * K + lastk) * F, F)
+  dispatch vcopy(m^.med, 0, tp^.mv, (t * K + lastk) * M, M)
+  dispatch vcopy(m^.s, 0, tp^.sv, (t * K + lastk) * S, S)
+  dispatch vcopy(m^.z, 0, tp^.z, (t * K + lastk) * S, S)
+  -- write candidate from the accepted cycle
+  cargo nk: int = M
+  check ALL {
+    "med wider than mem dim": M > D
+    passed { nk = D }
+  }
+  dispatch vcopy(tp^.wk, t * D, tp^.mv, (t * K + lastk) * M, nk)
+  cargo nv: int = S
+  check ALL {
+    "slow wider than mem dim": S > D
+    passed { nv = D }
+  }
+  dispatch vcopy(tp^.wv, t * D, tp^.sv, (t * K + lastk) * S, nv)
+  -- selective write flag: novelty threshold plus a cadence
+  cargo wf: int = 0
+  check ALL {
+    "cadence": (t % cfg.write_every) == 0
+    passed {
+      seal nov: float32 = dispatch mem_novelty(addr m^.mem, tp^.wk, t * D)
+      check ALL {
+        "novel": nov >= convert float32(cfg.novelty_milli) / convert float32(1000.0)
+        passed { wf = 1 }
+      }
+    }
+  }
+  tp^.wflag[t] = wf
+
+  -- output logits from the accepted representation
+  dispatch vzero(tp^.logits, t * V, V)
+  dispatch matvec_acc(m^.w, lay.ow, m^.z, 0, tp^.logits, t * V, V, S)
+  cargo i: int = 0
+  until i >= V {
+    tp^.logits[t * V + i] = tp^.logits[t * V + i] + m^.w[lay.ob + i]
+    i = i + 1
+  }
+  deliver
+}
+
+-- Forward a whole chunk of tokens.
+ship cargo_forward_chunk(need m: ptr<Model>, need tp: ptr<Tape>, need toks: slice<int>, need n: int) -> void {
+  cargo t: int = 0
+  until t >= n {
+    dispatch cargo_forward_token(m, tp, t, toks[t])
+    t = t + 1
+  }
+  deliver
+}
+
+-- Cross-entropy for one position; probs becomes p - onehot.
+ship cargo_loss_token(need m: ptr<Model>, need tp: ptr<Tape>, need t: int, need target: int) -> void {
+  seal V: int = m^.cfg.vocab
+  dispatch vcopy(tp^.probs, t * V, tp^.logits, t * V, V)
+  seal ls: float32 = dispatch softmax_ce(tp^.probs, t * V, V, target)
+  tp^.loss[t] = ls
+  deliver
+}
+
+-- --------------------------------------------------------------- backward
+
+-- Backward one token. df_next/dm_next/ds_next are the gradients flowing in
+-- from the next token's committed states; gradients for this token's input
+-- states are accumulated into the caller's accumulators.
+
+ship cargo_backward_token(need m: ptr<Model>, need tp: ptr<Tape>, need t: int,
+                          need df_next: slice<float32>,
+                          need dm_next: slice<float32>,
+                          need ds_next: slice<float32>) -> void {
+  seal cfg: Config = m^.cfg
+  seal lay: Layout = m^.lay
+  seal E: int = cfg.embed
+  seal F: int = cfg.fast
+  seal M: int = cfg.med
+  seal S: int = cfg.slow
+  seal D: int = cfg.mem_dim
+  seal V: int = cfg.vocab
+  seal K: int = cfg.max_cycles
+  seal used: int = tp^.cycles[t]
+  seal lastk: int = used - 1
+  seal fbscale2: float32 = convert float32(cfg.fb_scale_milli) / convert float32(1000.0)
+  seal lam: float32 = convert float32(cfg.halt_weight_milli) / 1000.0
+
+  dispatch vzero(m^.dcar_f, 0, F)
+  dispatch vzero(m^.dcar_m, 0, M)
+  dispatch vzero(m^.dcar_s, 0, S)
+  dispatch vzero(m^.emb, 0, E)
+
+  -- output head
+  dispatch vzero(m^.dz, 0, S)
+  dispatch matvec_t_acc(m^.w, lay.ow, tp^.probs, t * V, m^.dz, 0, V, S)
+  dispatch outer_acc(m^.g, lay.ow, tp^.probs, t * V, tp^.z, (t * K + lastk) * S, V, S)
+  cargo i: int = 0
+  until i >= V {
+    m^.g[lay.ob + i] = m^.g[lay.ob + i] + tp^.probs[t * V + i]
+    i = i + 1
+  }
+
+  cargo k: int = lastk
+  until k < 0 {
+    seal so: int = (t * K + k) * S
+    -- dZ for this cycle
+    dispatch vzero(m^.dtmp, 0, S)
+    check ALL {
+      "last": k == lastk
+      passed {
+        dispatch vadd(m^.dtmp, 0, m^.dz, 0, S)
+      }
+      failed {
+        -- feedback path: Q_{k+1} = scale * (fbw S_k + fbb).
+        -- The feedback weights receive their gradient (with S treated as a
+        -- fixed input), but the gradient does NOT propagate to S_k: the
+        -- cycle-to-cycle loop is cut, which keeps the recurrent gradient
+        -- bounded over long runs. This is a truncated-gradient choice and is
+        -- documented in docs/ARCHITECTURE.md.
+        dispatch outer_acc(m^.g, lay.fbw, m^.dq, 0, tp^.sv, so, F, S)
+        cargo j: int = 0
+        until j >= F {
+          m^.g[lay.fbb + j] = m^.g[lay.fbb + j] + m^.dq[j] * fbscale2
+          j = j + 1
+        }
+      }
+    }
+    -- halting unit: BCE with the stability label
+    seal p: float32 = tp^.halt[t * K + k]
+    cargo y: float32 = 0.0
+    check ALL {
+      "stable": tp^.delta[t * K + k] < convert float32(cfg.delta_eps) / convert float32(1000.0)
+      passed { y = 1.0 }
+    }
+    seal dzh: float32 = (p - y) * lam
+    tp^.hl[t] = tp^.hl[t] + (0.0 - (y * dispatch logf(p + 0.0000001) + (1.0 - y) * dispatch logf(1.0 - p + 0.0000001))) * lam
+    cargo j: int = 0
+    until j >= S {
+      m^.dtmp[j] = m^.dtmp[j] + m^.w[lay.hw + j] * dzh
+      j = j + 1
+    }
+    j = 0
+    until j >= S {
+      m^.g[lay.hw + j] = m^.g[lay.hw + j] + dzh * tp^.z[so + j]
+      j = j + 1
+    }
+    m^.g[lay.hb] = m^.g[lay.hb] + dzh
+
+    -- consolidate
+    dispatch outer_acc(m^.g, lay.cwf, m^.dtmp, 0, tp^.fv, (t * K + k) * F, S, F)
+    dispatch outer_acc(m^.g, lay.cwm, m^.dtmp, 0, tp^.mv, (t * K + k) * M, S, M)
+    dispatch outer_acc(m^.g, lay.cws, m^.dtmp, 0, tp^.sv, so, S, S)
+    dispatch outer_acc(m^.g, lay.cwr, m^.dtmp, 0, m^.r, 0, S, D)
+    j = 0
+    until j >= S {
+      m^.g[lay.cb + j] = m^.g[lay.cb + j] + m^.dtmp[j]
+      j = j + 1
+    }
+    dispatch vzero(m^.df, 0, F)
+    dispatch vzero(m^.dm, 0, M)
+    dispatch vzero(m^.ds, 0, S)
+    dispatch vzero(m^.dr, 0, D)
+    dispatch matvec_t_acc(m^.w, lay.cwf, m^.dtmp, 0, m^.df, 0, S, F)
+    dispatch matvec_t_acc(m^.w, lay.cwm, m^.dtmp, 0, m^.dm, 0, S, M)
+    dispatch matvec_t_acc(m^.w, lay.cws, m^.dtmp, 0, m^.ds, 0, S, S)
+    dispatch matvec_t_acc(m^.w, lay.cwr, m^.dtmp, 0, m^.dr, 0, S, D)
+
+    -- SLOW backward
+    seal mo: int = (t * K + k) * M
+        -- the committed state of this token is the last cycle's output, so the
+    -- gradient arriving from the next token enters here
+    check ALL {
+      "last cycle": k == lastk
+      passed { dispatch vadd(m^.ds, 0, ds_next, 0, S) }
+    }
+    j = 0
+    until j >= S {
+      seal gs: float32 = tp^.sg[so + j]
+      seal cs: float32 = tp^.sc[so + j]
+      seal dgs: float32 = m^.ds[j] * (tp^.sp[t * S + j] - cs)
+      seal dcs: float32 = m^.ds[j] * (1.0 - gs)
+      m^.dpre[j] = dgs * gs * (1.0 - gs)
+      m^.dpre[S + j] = dcs * (1.0 - cs * cs)
+      j = j + 1
+    }
+    dispatch outer_acc(m^.g, lay.swx, m^.dpre, 0, tp^.mv, mo, 2 * S, M)
+    dispatch outer_acc(m^.g, lay.swh, m^.dpre, 0, tp^.sp, t * S, 2 * S, S)
+    dispatch outer_acc(m^.g, lay.swr, m^.dpre, 0, m^.r, 0, 2 * S, D)
+    j = 0
+    until j >= 2 * S {
+      m^.g[lay.sb + j] = m^.g[lay.sb + j] + m^.dpre[j]
+      j = j + 1
+    }
+    dispatch matvec_t_acc(m^.w, lay.swx, m^.dpre, 0, m^.dm, 0, 2 * S, M)
+    dispatch matvec_t_acc(m^.w, lay.swh, m^.dpre, 0, m^.dcar_s, 0, 2 * S, S)
+    dispatch matvec_t_acc(m^.w, lay.swr, m^.dpre, 0, m^.dr, 0, 2 * S, D)
+    j = 0
+    until j >= S {
+      m^.dcar_s[j] = m^.dcar_s[j] + m^.ds[j] * tp^.sg[so + j]
+      j = j + 1
+    }
+
+    -- MEDIUM backward
+    seal fo: int = (t * K + k) * F
+    check ALL {
+      "last cycle": k == lastk
+      passed { dispatch vadd(m^.dm, 0, dm_next, 0, M) }
+    }
+    j = 0
+    until j >= M {
+      seal gm: float32 = tp^.mg[mo + j]
+      seal cm: float32 = tp^.mc[mo + j]
+      seal dgm: float32 = m^.dm[j] * (tp^.mp[t * M + j] - cm)
+      seal dcm: float32 = m^.dm[j] * (1.0 - gm)
+      m^.dpre[j] = dgm * gm * (1.0 - gm)
+      m^.dpre[M + j] = dcm * (1.0 - cm * cm)
+      j = j + 1
+    }
+    dispatch outer_acc(m^.g, lay.mwx, m^.dpre, 0, tp^.fv, fo, 2 * M, F)
+    dispatch outer_acc(m^.g, lay.mwh, m^.dpre, 0, tp^.mp, t * M, 2 * M, M)
+    j = 0
+    until j >= 2 * M {
+      m^.g[lay.mb + j] = m^.g[lay.mb + j] + m^.dpre[j]
+      j = j + 1
+    }
+    dispatch matvec_t_acc(m^.w, lay.mwx, m^.dpre, 0, m^.df, 0, 2 * M, F)
+    dispatch matvec_t_acc(m^.w, lay.mwh, m^.dpre, 0, m^.dcar_m, 0, 2 * M, M)
+    j = 0
+    until j >= M {
+      m^.dcar_m[j] = m^.dcar_m[j] + m^.dm[j] * tp^.mg[mo + j]
+      j = j + 1
+    }
+
+    -- FAST backward
+    seal qo: int = (t * K + k) * F
+        check ALL {
+      "last cycle": k == lastk
+      passed { dispatch vadd(m^.df, 0, df_next, 0, F) }
+    }
+    j = 0
+    until j >= F {
+      seal gf: float32 = tp^.fg[fo + j]
+      seal cf: float32 = tp^.fc[fo + j]
+      seal dgf: float32 = m^.df[j] * (tp^.fp[t * F + j] - cf)
+      seal dcf: float32 = m^.df[j] * (1.0 - gf)
+      m^.dpre[j] = dgf * gf * (1.0 - gf)
+      m^.dpre[F + j] = dcf * (1.0 - cf * cf)
+      j = j + 1
+    }
+    dispatch outer_acc(m^.g, lay.fwx, m^.dpre, 0, tp^.emb, t * E, 2 * F, E)
+    dispatch outer_acc(m^.g, lay.fwh, m^.dpre, 0, tp^.fp, t * F, 2 * F, F)
+    dispatch outer_acc(m^.g, lay.fwq, m^.dpre, 0, tp^.q, qo, 2 * F, F)
+    j = 0
+    until j >= 2 * F {
+      m^.g[lay.fb + j] = m^.g[lay.fb + j] + m^.dpre[j]
+      j = j + 1
+    }
+    dispatch matvec_t_acc(m^.w, lay.fwx, m^.dpre, 0, m^.emb, 0, 2 * F, E)
+    dispatch matvec_t_acc(m^.w, lay.fwh, m^.dpre, 0, m^.dcar_f, 0, 2 * F, F)
+        dispatch vzero(m^.dq, 0, F)
+    check ALL {
+      "after zero": not (m^.dq[0] == m^.dq[0])
+      passed {
+        dispatch report("[dq nan after zero t=")
+        dispatch print_int(t)
+        dispatch report(" k=")
+        dispatch print_int(k)
+        dispatch report("]\n")
+      }
+    }
+    dispatch matvec_t_acc(m^.w, lay.fwq, m^.dpre, 0, m^.dq, 0, 2 * F, F)
+    check ALL {
+      "show": not (m^.dq[0] == m^.dq[0])
+      passed {
+        dispatch report("[dq0=")
+        dispatch report(dispatch fmt_f32(m^.dq[0], 3))
+        dispatch report(" dpre0=")
+        dispatch report(dispatch fmt_f32(m^.dpre[0], 3))
+        dispatch report(" dpre1=")
+        dispatch report(dispatch fmt_f32(m^.dpre[1], 3))
+        dispatch report(" w0=")
+        dispatch report(dispatch fmt_f32(m^.w[lay.fwq], 3))
+        dispatch report("]\n")
+      }
+    }
+        j = 0
+    until j >= F {
+      m^.dcar_f[j] = m^.dcar_f[j] + m^.df[j] * tp^.fg[fo + j]
+      j = j + 1
+    }
+    k = k - 1
+  }
+  -- embedding gradient: the token embedding is shared by every cycle, so it
+  -- is added once after all cycles have contributed to dE
+  cargo j2: int = 0
+  until j2 >= E {
+    m^.g[lay.emb + tp^.tok[t] * E + j2] = m^.g[lay.emb + tp^.tok[t] * E + j2] + m^.emb[j2]
+    j2 = j2 + 1
+  }
+
+  -- memory query gradient (values and keys are non-trainable state)
+  -- R = sum_j a_j v_j with a = softmax(cos(q, k)), so
+  --   dq = sum_j (dR . v_j) * a_j * (k_j - sum_l a_l k_l)
+  cargo cnt: int = tp^.rcnt[t]
+  check ALL {
+    "no memory": cnt == 0
+    passed {
+      dispatch vzero(m^.dr, 0, D)
+      cnt = 0
+    }
+  }
+  check ALL {
+    "has memory": cnt > 0
+    passed {
+      seal qscale: float32 = dispatch rsqrtf(D)
+      dispatch vzero(m^.rq, 0, D)
+      dispatch vzero(m^.mk, 0, D)
+      cargo j: int = 0
+      until j >= cnt {
+        seal slot: int = tp^.ri[t * cfg.mem_topk + j]
+        seal aj: float32 = tp^.ra[t * cfg.mem_topk + j]
+        seal base: int = slot * D
+        cargo d: int = 0
+        until d >= D {
+          m^.mk[d] = m^.mk[d] + aj * m^.mem.keys[base + d]
+          d = d + 1
+        }
+        j = j + 1
+      }
+      j = 0
+      until j >= cnt {
+        seal slot: int = tp^.ri[t * cfg.mem_topk + j]
+        seal aj: float32 = tp^.ra[t * cfg.mem_topk + j]
+        seal base: int = slot * D
+        seal daj: float32 = dispatch dotf(m^.dr, 0, m^.mem.vals, base, D)
+        cargo d: int = 0
+        until d >= D {
+          m^.rq[d] = m^.rq[d] + daj * aj * (m^.mem.keys[base + d] - m^.mk[d]) * qscale
+          d = d + 1
+        }
+        j = j + 1
+      }
+      dispatch matvec_t_acc(m^.w, lay.mq, m^.rq, 0, m^.dcar_m, 0, D, M)
+      dispatch outer_acc(m^.g, lay.mq, m^.rq, 0, tp^.mp, t * M, D, M)
+    }
+  }
+
+  -- replace the consumed incoming gradient with this token's input-state
+  -- gradient (the same buffer is handed to the previous token next)
+  dispatch vzero(df_next, 0, F)
+  dispatch vzero(dm_next, 0, M)
+  dispatch vzero(ds_next, 0, S)
+  dispatch vadd(df_next, 0, m^.dcar_f, 0, F)
+  dispatch vadd(dm_next, 0, m^.dcar_m, 0, M)
+  dispatch vadd(ds_next, 0, m^.dcar_s, 0, S)
+  deliver
+}
+
+-- Backward a whole chunk. State gradients are truncated at the chunk start.
+ship cargo_backward_chunk(need m: ptr<Model>, need tp: ptr<Tape>, need n: int) -> void {
+  seal F: int = m^.cfg.fast
+  seal M: int = m^.cfg.med
+  seal S: int = m^.cfg.slow
+  seal df: slice<float32> = dispatch alloc_f32(F)
+  seal dm: slice<float32> = dispatch alloc_f32(M)
+  seal ds: slice<float32> = dispatch alloc_f32(S)
+  dispatch vzero(df, 0, F)
+  dispatch vzero(dm, 0, M)
+  dispatch vzero(ds, 0, S)
+  cargo t: int = n - 1
+  until t < 0 {
+    -- accumulate into the next-token accumulators: df/dm/ds hold dL/d(state_t)
+    dispatch cargo_backward_token(m, tp, t, df, dm, ds)
+    t = t - 1
+  }
+  drop df
+  drop dm
+  drop ds
+  deliver
+}
+
+-- Apply deferred memory writes for a chunk (after backward, so retrieved
+-- values stayed stable). Only flagged tokens are written.
+ship cargo_memory_commit(need m: ptr<Model>, need tp: ptr<Tape>, need n: int) -> int {
+  cargo writes: int = 0
+  cargo t: int = 0
+  until t >= n {
+    check ALL {
+      "write flagged": tp^.wflag[t] == 1
+      passed {
+        dispatch mem_write(addr m^.mem, tp^.wk, t * m^.cfg.mem_dim, tp^.wv, t * m^.cfg.mem_dim)
+        writes = writes + 1
+      }
+    }
+    t = t + 1
+  }
+  deliver writes
+}
+
+-- --------------------------------------------------------------- inference
+
+-- Greedy or sampled next token from the logits of position t.
+ship cargo_infer_probs(need m: ptr<Model>, need tp: ptr<Tape>, need t: int) -> void {
+  seal V: int = m^.cfg.vocab
+  dispatch vcopy(m^.probs, 0, tp^.logits, t * V, V)
+  dispatch softmax(m^.probs, 0, V)
+  deliver
+}
+
+-- Multiply the probability of recently generated tokens by (1 - pen/1000).
+ship cargo_rep_penalty(need m: ptr<Model>, need hist: slice<int>, need hn: int, need pen: int) -> void {
+  seal V: int = m^.cfg.vocab
+  cargo f: float32 = convert float32(1000 - pen) / convert float32(1000.0)
+  cargo lim: int = hn
+  check ALL {
+    "cap": lim > 16
+    passed { lim = 16 }
+  }
+  cargo i: int = 0
+  until i >= lim {
+    check ALL {
+      "in range": hist[i] >= 0 and hist[i] < V
+      passed {
+        m^.probs[hist[i]] = m^.probs[hist[i]] * f
+      }
+    }
+    i = i + 1
+  }
+  cargo sum: float32 = 0.0
+  i = 0
+  until i >= V {
+    sum = sum + m^.probs[i]
+    i = i + 1
+  }
+  check ALL {
+    "sum > 0": sum > 0.0
+    passed {
+      i = 0
+      until i >= V {
+        m^.probs[i] = m^.probs[i] / sum
+        i = i + 1
+      }
+    }
+  }
+  deliver
+}
+
+ship cargo_sample(need m: ptr<Model>, need temperature: float32, need greedy: int, need seed: ptr<int>) -> int {
+  seal V: int = m^.cfg.vocab
+  check ALL {
+    "greedy": greedy == 1
+    passed { deliver dispatch argmax(m^.probs, 0, V) }
+  }
+  -- temperature scaling on a copy of the probabilities (renormalized)
+  cargo i: int = 0
+  until i >= V {
+    m^.probs[i] = dispatch powf(m^.probs[i], 1.0 / temperature)
+    i = i + 1
+  }
+  cargo sum: float32 = 0.0
+  i = 0
+  until i >= V {
+    sum = sum + m^.probs[i]
+    i = i + 1
+  }
+  check ALL {
+    "sum > 0": sum > 0.0
+    passed {
+      i = 0
+      until i >= V {
+        m^.probs[i] = m^.probs[i] / sum
+        i = i + 1
+      }
+    }
+  }
+  seal u: float32 = dispatch rng_uniform(seed)
+  deliver dispatch sample_from(m^.probs, 0, V, u)
+}

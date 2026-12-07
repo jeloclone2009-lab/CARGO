@@ -1,0 +1,9 @@
+-- E013: missing field(s) in a record initializer
+record P {
+  x: int,
+  y: int
+}
+
+ship main() -> void {
+  cargo p: P = P { x = 1 }
+}

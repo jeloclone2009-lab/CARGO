@@ -1,0 +1,187 @@
+-- tests/numerics/quant_basic.truck — INT8/FP16/INT4 round trips and kernels
+import "../../std/io.truck"
+import "../../std/numerics/quant.truck"
+
+cargo fails: int = 0
+
+ship expect_true(need name: str, need ok: bool) -> void {
+  check ALL {
+    "expected true": not ok
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship nearf(need name: str, need got: float, need wnt: float, need tol: float) -> void {
+  seal d: float = dispatch math_abs(got - wnt)
+  check ALL {
+    "within tolerance": d > tol
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship main() -> int {
+  -- per-tensor scale and int8 round trip (error bounded by scale/2)
+  cargo xs: slice<float32> = make float32[8]
+  xs[0] = 0.5
+  xs[1] = -1.25
+  xs[2] = 2.0
+  xs[3] = 0.0
+  xs[4] = 127.0
+  xs[5] = -127.0
+  xs[6] = 0.001
+  xs[7] = 63.5
+  seal scale: float32 = dispatch qt_scale_i8(xs)
+  dispatch nearf("scale", convert float(scale), 1.0, 0.000001)
+  cargo qs: slice<int8> = make int8[8]
+  dispatch qt_quantize_f32_i8(xs, scale, qs)
+  cargo rec: slice<float32> = make float32[8]
+  dispatch qt_dequantize_i8_f32(qs, scale, rec)
+  cargo i: int = 0
+  until i >= 8 {
+    seal err: float32 = dispatch math_absf(rec[i] - xs[i])
+    check ALL {
+      "roundtrip error bound": err > scale * 0.5 + 0.0001
+      passed {
+        dispatch report("FAIL int8 roundtrip element\n")
+        fails = fails + 1
+      }
+    }
+    i = i + 1
+  }
+  dispatch expect_true("saturation 127", convert int(qs[4]) == 127)
+  dispatch expect_true("saturation -127", convert int(qs[5]) == 0 - 127)
+
+  -- int8 dot with int32 accumulation vs float reference
+  cargo ws: slice<int8> = make int8[4]
+  cargo iv: slice<int8> = make int8[4]
+  ws[0] = 100
+  ws[1] = convert int8(-100)
+  ws[2] = 127
+  ws[3] = 50
+  iv[0] = 100
+  iv[1] = 100
+  iv[2] = 127
+  iv[3] = convert int8(-50)
+  seal dot: int32 = dispatch qt_dot_i8_i32(ws, iv)
+  dispatch expect_true("int8 dot", convert int(dot) == 10000 - 10000 + 16129 - 2500)
+  cargo wf: slice<float32> = make float32[4]
+  cargo vf: slice<float32> = make float32[4]
+  dispatch qt_dequantize_i8_f32(ws, scale, wf)
+  dispatch qt_dequantize_i8_f32(iv, scale, vf)
+  seal fdot: float32 = dispatch la_vecf_dot(wf, vf)
+  dispatch nearf("dequant dot matches int32", convert float(fdot), convert float(convert int(dot)) * convert float(scale) * convert float(scale), 0.001)
+
+  -- int8 matmul known answer
+  cargo aq: MatQ8 = MatQ8 { rows = 2, cols = 2, data = nowhere }
+  cargo bq: MatQ8 = MatQ8 { rows = 2, cols = 2, data = nowhere }
+  aq.data = convert ptr<int8>(dispatch malloc(4))
+  bq.data = convert ptr<int8>(dispatch malloc(4))
+  aq.data[0] = 1
+  aq.data[1] = 2
+  aq.data[2] = 3
+  aq.data[3] = 4
+  bq.data[0] = 5
+  bq.data[1] = 6
+  bq.data[2] = 7
+  bq.data[3] = 8
+  cargo out32: slice<int32> = make int32[4]
+  dispatch qt_matmul_i8_i32(aq, bq, out32)
+  dispatch expect_true("int8 matmul 00", convert int(out32[0]) == 19)
+  dispatch expect_true("int8 matmul 11", convert int(out32[3]) == 50)
+
+  -- per-row quantization + dequantizing matvec
+  cargo w: slice<float32> = make float32[6]
+  w[0] = 10.0
+  w[1] = -20.0
+  w[2] = 5.0
+  w[3] = 1.0
+  w[4] = 0.0
+  w[5] = -3.0
+  seal wm: MatViewF32 = dispatch la_matf(2, 3, w.ptr)
+  cargo scales: slice<float32> = make float32[2]
+  cargo wq: MatQ8 = MatQ8 { rows = 2, cols = 3, data = nowhere }
+  wq.data = convert ptr<int8>(dispatch malloc(6))
+  dispatch qt_quantize_rows_f32_i8(wm, scales, wq)
+  dispatch nearf("row scale 0", convert float(scales[0]), 20.0 / 127.0, 0.000001)
+  cargo xq: slice<int8> = make int8[3]
+  xq[0] = 127
+  xq[1] = 0
+  xq[2] = 0
+  cargo y: slice<float32> = make float32[2]
+  dispatch qt_matvec_i8_f32(wq, scales, xq, 1.0, y)
+  seal want0: float32 = convert float32(convert int(wq.data[0])) * scales[0] * convert float32(convert int(xq[0]))
+  seal want1: float32 = convert float32(convert int(wq.data[3])) * scales[1] * convert float32(convert int(xq[0]))
+  dispatch nearf("dequant matvec row0", convert float(y[0]), convert float(want0), 0.001)
+  dispatch nearf("dequant matvec row1", convert float(y[1]), convert float(want1), 0.001)
+
+  -- fp16 bit conversions (round-to-nearest-even, exact values)
+  dispatch expect_true("fp16 1.0", convert int(dispatch qt_f32_to_f16_bits(1.0)) == 15360)
+  dispatch expect_true("fp16 0.5", convert int(dispatch qt_f32_to_f16_bits(0.5)) == 14336)
+  dispatch expect_true("fp16 2.0", convert int(dispatch qt_f32_to_f16_bits(2.0)) == 16384)
+  dispatch expect_true("fp16 65504 max", convert int(dispatch qt_f32_to_f16_bits(65504.0)) == 31743)
+  dispatch expect_true("fp16 inf", convert int(dispatch qt_f32_to_f16_bits(100000.0)) == 31744)
+  dispatch nearf("fp16 -> f32 1.0", convert float(dispatch qt_f16_bits_to_f32(convert uint16(15360))), 1.0, 0.0)
+  dispatch nearf("fp16 -> f32 65504", convert float(dispatch qt_f16_bits_to_f32(convert uint16(31743))), 65504.0, 0.0)
+  dispatch nearf("fp16 -> f32 subnormal", convert float(dispatch qt_f16_bits_to_f32(convert uint16(1))), 0.000000059604645, 0.000000000000001)
+  dispatch nearf("fp16 -> f32 denorm max", convert float(dispatch qt_f16_bits_to_f32(convert uint16(1023))), 0.000060975556, 0.0000000001)
+  cargo zf: float32 = 0.0
+  seal nanbits: uint16 = dispatch qt_f32_to_f16_bits(zf / zf)
+  seal nanback: float32 = dispatch qt_f16_bits_to_f32(nanbits)
+  dispatch expect_true("fp16 NaN preserved", dispatch math_is_nanf(nanback))
+  dispatch nearf("fp16 -0 sign", convert float(dispatch qt_f16_bits_to_f32(convert uint16(32768))), 0.0, 0.0)
+  dispatch nearf("fp16 RNE ties", convert float(dispatch qt_f16_bits_to_f32(dispatch qt_f32_to_f16_bits(1.0009766))), 1.0009766, 0.000001)
+
+  -- pack/unpack round trip
+  cargo pf: slice<float32> = make float32[4]
+  pf[0] = 0.25
+  pf[1] = 1.5
+  pf[2] = -3.0
+  pf[3] = 100.0
+  cargo ph: slice<uint16> = make uint16[4]
+  dispatch qt_pack_f16(pf, ph)
+  cargo pu: slice<float32> = make float32[4]
+  dispatch qt_unpack_f16(ph, pu)
+  cargo k: int = 0
+  until k >= 4 {
+    dispatch nearf("fp16 pack roundtrip", convert float(pu[k]), convert float(pf[k]), 0.000001)
+    k = k + 1
+  }
+
+  -- int4 packing (nibbles, low first, sign-extended)
+  cargo i4s: slice<float32> = make float32[4]
+  i4s[0] = 7.0
+  i4s[1] = -7.0
+  i4s[2] = 3.0
+  i4s[3] = -1.0
+  seal scale4: float32 = dispatch qt_scale_i4(i4s)
+  dispatch nearf("int4 scale", convert float(scale4), 1.0, 0.000001)
+  cargo packed: slice<uint8> = make uint8[2]
+  dispatch qt_quantize_f32_i4(i4s, scale4, packed)
+  dispatch expect_true("int4 bytes", convert int(packed[0]) == ((7 band 15) bor ((9 band 15) shl 4)))
+  cargo u4: slice<float32> = make float32[4]
+  dispatch qt_dequantize_i4_f32(packed, 4, 4.0, u4)
+  dispatch nearf("int4 dequant 0", convert float(u4[0]), 28.0, 0.000001)
+  dispatch nearf("int4 dequant 1", convert float(u4[1]), -28.0, 0.000001)
+
+  check ALL {
+    "failures": fails > 0
+    passed {
+      dispatch report("quant_basic: FAILED\n")
+      deliver 1
+    }
+  }
+  dispatch report("all ok\n")
+  deliver 0
+}

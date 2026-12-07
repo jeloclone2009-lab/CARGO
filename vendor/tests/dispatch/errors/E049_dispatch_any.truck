@@ -1,0 +1,9 @@
+ship f() -> void {
+  deliver
+}
+ship main() -> void {
+  dispatch ANY {
+    dispatch f()
+  }
+  deliver
+}

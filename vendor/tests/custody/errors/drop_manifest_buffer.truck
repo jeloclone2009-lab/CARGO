@@ -1,0 +1,13 @@
+import "../../../std/io.truck"
+
+-- E037: a manifest owns its fields as a unit - its heap buffers are released
+-- with the manifest, not field by field.
+
+ship main() -> int {
+  manifest m {
+    cargo tag: int = 1
+    cargo data: slice<int> = make int[2]
+  }
+  drop m.data.ptr
+  deliver 0
+}

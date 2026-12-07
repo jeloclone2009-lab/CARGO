@@ -1,0 +1,541 @@
+-- std/numerics/quant.truck — quantization (Logistics v1.8, roadmap §11)
+--
+-- Lower-precision number formats for CPU inference:
+--   INT8  (high priority)  — symmetric per-tensor and per-row scales,
+--                            INT32 accumulation in dot/matvec/matmul
+--   FP16  (compact storage) — IEEE binary16 bits, round-to-nearest-even,
+--                            exact dequantization including denormals
+--   INT4  (aggressive)     — packed nibbles, symmetric scale amax/7
+--
+-- Quantization policy (documented per roadmap §11.2):
+--   storage int8/int4 two's complement, symmetric (zero point = 0),
+--   scale = amax / (2^(bits-1) - 1) per tensor or per row (axis = rows),
+--   rounding = round-half-away-from-zero (math_roundf),
+--   saturation clamps to [-127, 127] / [-7, 7] (no wraparound),
+--   accumulation in INT32 to avoid overflow.
+-- Quantized formats are opt-in library types, never default numerics.
+
+import "scalar.truck"
+import "linalg.truck"
+import "../io.truck"
+import "../sys.truck"
+
+record MatQ8 {
+  rows: int,
+  cols: int,
+  data: ptr<int8>
+}
+
+-- ------------------------------------------------------------------ scales
+
+-- Symmetric INT8 scale for values in [-amax, amax]: amax / 127. Zero input
+-- yields scale 1.0 (an all-zero tensor quantizes to all-zero regardless).
+ship qt_scale_i8(need xs: slice<float32>) -> float32 {
+  cargo amax: float32 = 0.0
+  cargo i: int = 0
+  until i >= xs.len {
+    seal a: float32 = dispatch math_absf(xs[i])
+    check ALL {
+      "bigger": a > amax
+      passed {
+        amax = a
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "amax == 0": amax == 0.0
+    passed {
+      deliver 1.0
+    }
+  }
+  deliver amax / 127.0
+}
+
+-- Symmetric INT4 scale: amax / 7 (zero input yields 1.0).
+ship qt_scale_i4(need xs: slice<float32>) -> float32 {
+  cargo amax: float32 = 0.0
+  cargo i: int = 0
+  until i >= xs.len {
+    seal a: float32 = dispatch math_absf(xs[i])
+    check ALL {
+      "bigger": a > amax
+      passed {
+        amax = a
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "amax == 0": amax == 0.0
+    passed {
+      deliver 1.0
+    }
+  }
+  deliver amax / 7.0
+}
+
+-- -------------------------------------------------------------- int8 kernels
+
+-- Quantize xs into qs with the given scale: q = clamp(round(x/scale)).
+ship qt_quantize_f32_i8(need xs: slice<float32>, need scale: float32, need qs: slice<int8>) -> void {
+  check ALL {
+    "len mismatch": xs.len > qs.len
+    passed {
+      dispatch eprint("qt_quantize_f32_i8: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= xs.len {
+    seal q: float32 = dispatch math_roundf(xs[i] / scale)
+    seal c: float32 = dispatch math_clampf(q, -127.0, 127.0)
+    qs[i] = convert int8(convert int(c))
+    i = i + 1
+  }
+  deliver
+}
+
+-- Dequantize qs into out: x = q * scale.
+ship qt_dequantize_i8_f32(need qs: slice<int8>, need scale: float32, need out: slice<float32>) -> void {
+  check ALL {
+    "len mismatch": qs.len > out.len
+    passed {
+      dispatch eprint("qt_dequantize_i8_f32: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= qs.len {
+    out[i] = convert float32(convert int(qs[i])) * scale
+    i = i + 1
+  }
+  deliver
+}
+
+-- Dot product of two int8 vectors accumulated in INT32.
+ship qt_dot_i8_i32(need qs: slice<int8>, need rs: slice<int8>) -> int32 {
+  cargo acc: int32 = 0i32
+  cargo i: int = 0
+  until i >= qs.len {
+    acc = acc + convert int32(qs[i]) * convert int32(rs[i])
+    i = i + 1
+  }
+  deliver acc
+}
+
+-- y[i] = sum_k W[i,k] * x[k] accumulated in INT32 (W row-major int8).
+ship qt_matvec_i8_i32(need m: MatQ8, need x: slice<int8>, need y: slice<int32>) -> void {
+  check ALL {
+    "x too short": m.cols > x.len
+    passed {
+      dispatch eprint("qt_matvec_i8_i32: x too short\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "y too short": m.rows > y.len
+    passed {
+      dispatch eprint("qt_matvec_i8_i32: y too short\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= m.rows {
+    cargo acc: int32 = 0i32
+    cargo k: int = 0
+    until k >= m.cols {
+      acc = acc + convert int32(m.data[m.cols * i + k]) * convert int32(x[k])
+      k = k + 1
+    }
+    y[i] = acc
+    i = i + 1
+  }
+  deliver
+}
+
+-- out = A * B in INT8 x INT8 -> INT32 (flat row-major out, rows(A) x cols(B)).
+-- B must not alias A. Accumulation is INT32 throughout.
+ship qt_matmul_i8_i32(need a: MatQ8, need b: MatQ8, need out: slice<int32>) -> void {
+  check ALL {
+    "shape mismatch": a.cols != b.rows
+    passed {
+      dispatch eprint("qt_matmul_i8_i32: a.cols != b.rows\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "out too short": a.rows * b.cols > out.len
+    passed {
+      dispatch eprint("qt_matmul_i8_i32: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= a.rows {
+    cargo j: int = 0
+    until j >= b.cols {
+      cargo acc: int32 = 0i32
+      cargo k: int = 0
+      until k >= a.cols {
+        acc = acc + convert int32(a.data[a.cols * i + k]) * convert int32(b.data[b.cols * k + j])
+        k = k + 1
+      }
+      out[i * b.cols + j] = acc
+      j = j + 1
+    }
+    i = i + 1
+  }
+  deliver
+}
+
+-- Dequantizing matvec for INT8 inference: y[i] = scales[i] * sum_k W[i,k] * x[k]
+-- (per-row scales — per-channel quantization along the output axis).
+ship qt_matvec_i8_f32(need m: MatQ8, need scales: slice<float32>, need x: slice<int8>, need xscale: float32, need y: slice<float32>) -> void {
+  check ALL {
+    "scales too short": m.rows > scales.len
+    passed {
+      dispatch eprint("qt_matvec_i8_f32: scales too short\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "y too short": m.rows > y.len
+    passed {
+      dispatch eprint("qt_matvec_i8_f32: y too short\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= m.rows {
+    cargo acc: int32 = 0i32
+    cargo k: int = 0
+    until k >= m.cols {
+      acc = acc + convert int32(m.data[m.cols * i + k]) * convert int32(x[k])
+      k = k + 1
+    }
+    y[i] = scales[i] * xscale * convert float32(acc)
+    i = i + 1
+  }
+  deliver
+}
+
+-- Per-row (per-channel, axis = rows) INT8 quantization of a weight matrix:
+-- each row gets its own scale (amax of the row / 127).
+ship qt_quantize_rows_f32_i8(need w: MatViewF32, need scales: slice<float32>, need q: MatQ8) -> void {
+  check ALL {
+    "shape mismatch": w.rows != q.rows or w.cols != q.cols
+    passed {
+      dispatch eprint("qt_quantize_rows_f32_i8: shape mismatch\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= w.rows {
+    cargo amax: float32 = 0.0
+    cargo k: int = 0
+    until k >= w.cols {
+      seal a: float32 = dispatch math_absf(w.data[w.rstride * i + w.cstride * k])
+      check ALL {
+        "bigger": a > amax
+        passed {
+          amax = a
+        }
+      }
+      k = k + 1
+    }
+    seal scale: float32 = dispatch qt_scale_from_amax(amax, 127.0)
+    scales[i] = scale
+    k = 0
+    until k >= w.cols {
+      seal c: float32 = dispatch math_clampf(dispatch math_roundf(w.data[w.rstride * i + w.cstride * k] / scale), -127.0, 127.0)
+      q.data[q.cols * i + k] = convert int8(convert int(c))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  deliver
+}
+
+-- Scale from a known amax (helper for custom pipelines); amax 0 yields 1.0.
+ship qt_scale_from_amax(need amax: float32, need levels: float32) -> float32 {
+  check ALL {
+    "amax == 0": amax == 0.0
+    passed {
+      deliver 1.0
+    }
+  }
+  deliver amax / levels
+}
+
+-- -------------------------------------------------------------- fp16 storage
+
+-- f32 bit pattern as an integer (type-punned through a pointer, like the
+-- compiler's own float-literal path).
+ship qt_f32_bits(need x: float32) -> int32 {
+  cargo v: float32 = x
+  seal p: ptr<float32> = addr v
+  seal ip: ptr<int32> = convert ptr<int32>(p)
+  deliver ip^
+}
+
+-- f32 from a bit pattern.
+ship qt_f32_from_bits(need b: int32) -> float32 {
+  cargo v: float32 = 0.0
+  seal p: ptr<float32> = addr v
+  seal ip: ptr<int32> = convert ptr<int32>(p)
+  ip^ = b
+  deliver v
+}
+
+-- float32 -> IEEE binary16 bits, round-to-nearest-even. Handles normals,
+-- denormals, overflow to infinity, NaN preserved. Flush-to-zero below
+-- 2^-25 (documented).
+ship qt_f32_to_f16_bits(need x: float32) -> uint16 {
+  seal f: int32 = dispatch qt_f32_bits(x)
+  seal sign: int32 = (f shr 16) band 32768
+  seal rest: int32 = f band 2147483647
+  cargo exp: int32 = (rest shr 23) band 255
+  seal mant: int32 = rest band 8388607
+
+  check ALL {
+    "exp == 255": exp == 255
+    passed {
+      check ALL {
+        "mant != 0": mant != 0
+        passed {
+          -- NaN: keep the top mantissa bit so it stays a NaN
+          deliver convert uint16((sign bor 31744) bor 512)
+        }
+      }
+      deliver convert uint16(sign bor 31744)
+    }
+  }
+  check ALL {
+    "overflow to inf": exp >= 143
+    passed {
+      deliver convert uint16(sign bor 31744)
+    }
+  }
+  check ALL {
+    "normal range": exp >= 113
+    passed {
+      -- 10-bit mantissa with round-to-nearest-even on the dropped 13 bits
+      cargo m: int32 = mant shr 13
+      seal rem: int32 = mant band 8191
+      check ALL {
+        "round up": rem > 4096 or (rem == 4096 and (m band 1) == 1)
+        passed {
+          m = m + 1
+        }
+      }
+      check ALL {
+        "mantissa carried": m == 1024
+        passed {
+          m = 0
+          exp = exp + 1
+        }
+      }
+      check ALL {
+        "rounded into overflow": exp > 143
+        passed {
+          deliver convert uint16(sign bor 31744)
+        }
+      }
+      deliver convert uint16(sign bor ((exp - 112) shl 10) bor m)
+    }
+  }
+  -- subnormal or underflow: value < 2^-14
+  check ALL {
+    "too small": exp < 101
+    passed {
+      deliver convert uint16(sign)
+    }
+  }
+  -- value = mfull * 2^(exp-150) = m16 * 2^-24, so
+  -- m16 = round(mfull / 2^(126-exp)); if it rounds up to 1024 the value
+  -- became the smallest normal
+  seal shift: int32 = 126 - exp
+  seal mfull: int32 = 8388608 bor mant
+  cargo m16: int32 = mfull shr shift
+  seal rem2: int32 = mfull band ((1 shl shift) - 1)
+  seal half: int32 = 1 shl (shift - 1)
+  check ALL {
+    "round up sub": rem2 > half or (rem2 == half and (m16 band 1) == 1)
+    passed {
+      m16 = m16 + 1
+    }
+  }
+  check ALL {
+    "rounded up to normal": m16 == 1024
+    passed {
+      deliver convert uint16(sign bor 1024)
+    }
+  }
+  deliver convert uint16(sign bor m16)
+}
+
+-- IEEE binary16 bits -> float32 (exact, including denormals and NaN).
+ship qt_f16_bits_to_f32(need h: uint16) -> float32 {
+  seal sign: int32 = (convert int32(h) shr 15) band 1
+  seal exp: int32 = (convert int32(h) shr 10) band 31
+  seal mant: int32 = convert int32(h) band 1023
+  check ALL {
+    "exp == 31": exp == 31
+    passed {
+      check ALL {
+        "nan": mant != 0
+        passed {
+          deliver dispatch qt_f32_from_bits((sign shl 31) bor 2139095040 bor (mant shl 13))
+        }
+      }
+      deliver dispatch qt_f32_from_bits((sign shl 31) bor 2139095040)
+    }
+  }
+  check ALL {
+    "exp != 0": exp != 0
+    passed {
+      -- normal: value = 2^(exp-15) * (1 + mant/1024)
+      seal bits: int32 = (sign shl 31) bor ((exp + 112) shl 23) bor (mant shl 13)
+      deliver dispatch qt_f32_from_bits(bits)
+    }
+  }
+  check ALL {
+    "zero": mant == 0
+    passed {
+      deliver dispatch qt_f32_from_bits(sign shl 31)
+    }
+  }
+  -- subnormal: value = mant * 2^-24. Find the highest set bit position p
+  -- (0..9); then f32 exponent field is 103+p and the mantissa is
+  -- (mant - 2^p) << (23 - p).
+  cargo p: int32 = 0
+  cargo probe: int32 = 1
+  until probe > mant {
+    probe = probe shl 1
+    p = p + 1
+  }
+  p = p - 1
+  seal top: int32 = 1 shl p
+  seal restm: int32 = mant bxor top
+  seal mant23: int32 = restm shl (23 - p)
+  seal bits: int32 = (sign shl 31) bor ((103 + p) shl 23) bor mant23
+  deliver dispatch qt_f32_from_bits(bits)
+}
+
+-- Pack f32 values into fp16 bits.
+ship qt_pack_f16(need xs: slice<float32>, need out: slice<uint16>) -> void {
+  check ALL {
+    "out too small": xs.len > out.len
+    passed {
+      dispatch eprint("qt_pack_f16: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= xs.len {
+    out[i] = dispatch qt_f32_to_f16_bits(xs[i])
+    i = i + 1
+  }
+  deliver
+}
+
+-- Unpack fp16 bits into f32 values (exact).
+ship qt_unpack_f16(need hs: slice<uint16>, need out: slice<float32>) -> void {
+  check ALL {
+    "out too small": hs.len > out.len
+    passed {
+      dispatch eprint("qt_unpack_f16: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= hs.len {
+    out[i] = dispatch qt_f16_bits_to_f32(hs[i])
+    i = i + 1
+  }
+  deliver
+}
+
+-- ------------------------------------------------------------- int4 packing
+
+-- Pack n int4 values (-8..7 range enforced by the caller's scale/clamp) two
+-- per byte, low nibble first. n must be even.
+ship qt_quantize_f32_i4(need xs: slice<float32>, need scale: float32, need out: slice<uint8>) -> void {
+  check ALL {
+    "odd length": xs.len % 2 != 0
+    passed {
+      dispatch eprint("qt_quantize_f32_i4: length must be even\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "out too small": xs.len / 2 > out.len
+    passed {
+      dispatch eprint("qt_quantize_f32_i4: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= xs.len {
+    seal lo: int = convert int(dispatch math_clampf(dispatch math_roundf(xs[i] / scale), -7.0, 7.0)) band 15
+    seal hi: int = convert int(dispatch math_clampf(dispatch math_roundf(xs[i + 1] / scale), -7.0, 7.0)) band 15
+    out[i / 2] = convert uint8(lo bor (hi shl 4))
+    i = i + 2
+  }
+  deliver
+}
+
+-- Unpack n int4 values (n even) and dequantize with scale.
+ship qt_dequantize_i4_f32(need packed: slice<uint8>, need n: int, need scale: float32, need out: slice<float32>) -> void {
+  check ALL {
+    "odd length": n % 2 != 0
+    passed {
+      dispatch eprint("qt_dequantize_i4_f32: length must be even\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "input too small": n / 2 > packed.len
+    passed {
+      dispatch eprint("qt_dequantize_i4_f32: input too small\n")
+      dispatch quit(109)
+    }
+  }
+  check ALL {
+    "out too small": n > out.len
+    passed {
+      dispatch eprint("qt_dequantize_i4_f32: output too small\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= n {
+    seal byte: int = convert int(packed[i / 2])
+    check ALL {
+      "low nibble": i % 2 == 0
+      passed {
+        cargo nib: int = byte band 15
+        check ALL {
+          "negative nibble": nib >= 8
+          passed {
+            nib = nib - 16
+          }
+        }
+        out[i] = convert float32(nib) * scale
+      }
+      failed {
+        cargo nib: int = (byte shr 4) band 15
+        check ALL {
+          "negative nibble": nib >= 8
+          passed {
+            nib = nib - 16
+          }
+        }
+        out[i] = convert float32(nib) * scale
+      }
+    }
+    i = i + 1
+  }
+  deliver
+}

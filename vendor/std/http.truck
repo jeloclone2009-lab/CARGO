@@ -1,0 +1,604 @@
+-- std/http.truck — plain HTTP/1.1 client over raw TCP sockets
+--
+-- A requests-style client: http_get / http_post with automatic redirects,
+-- Content-Length and chunked bodies, header lookup. Plain HTTP only; for
+-- HTTPS use std/web.truck (which routes https:// through libcurl).
+--
+--   seal r: HttpResp = dispatch http_get("http://example.com/")
+--   check ALL { "status 200": r.status == 200 passed { dispatch report(r.body) } }
+--   seal ct: str = dispatch resp_header(r, "content-type")
+--
+--   seal r2: HttpResp = dispatch http_post("http://host/upload",
+--                                          "text/plain", "hello")
+
+import "net.truck"
+import "str.truck"
+import "buf.truck"
+import "io.truck"
+
+seal HTTP_DEFAULT_TIMEOUT: int = 15
+seal HTTP_MAX_REDIRECTS: int = 5
+seal HTTP_UA: str = "logistics-http/1.0"
+
+-- A parsed absolute URL.
+record Url {
+  scheme: str,
+  host: str,
+  port: int,
+  path: str
+}
+
+-- Release the owned strings of a parsed Url.
+ship http_url_drop(need u: Url) -> void {
+  dispatch str_drop(u.scheme)
+  dispatch str_drop(u.host)
+  dispatch str_drop(u.path)
+  deliver
+}
+
+-- Parse an absolute URL (scheme://host[:port][/path][?query][#frag]).
+-- All string fields are owned heap copies; release with http_url_drop.
+-- Unknown scheme or missing host gives scheme = "".
+ship http_parse_url(need u: str) -> Url {
+  cargo out: Url = Url { scheme = str { ptr = nowhere, len = 0 }, host = str { ptr = nowhere, len = 0 }, port = 0, path = str { ptr = nowhere, len = 0 } }
+  seal sp: int = dispatch str_find(u, "://")
+  check ALL {
+    "no scheme separator": sp < 0
+    passed {
+      deliver out
+    }
+  }
+  seal low: str = dispatch ci_lower(dispatch str_slice(u, 0, sp))
+  out.scheme = dispatch net_str_clone(low)
+  dispatch str_drop(low)
+  seal rest: str = dispatch str_slice(u, sp + 3, u.len)
+  cargo slash: int = dispatch str_find(rest, "/")
+  check ALL {
+    "no slash": slash < 0
+    passed {
+      slash = rest.len
+    }
+  }
+  seal hostpart: str = dispatch str_slice(rest, 0, slash)
+  out.path = dispatch net_str_clone(dispatch str_slice(rest, slash, rest.len))
+  check ALL {
+    "empty path": out.path.len == 0
+    passed {
+      dispatch str_drop(out.path)
+      out.path = dispatch net_str_clone("/")
+    }
+  }
+  seal frag: int = dispatch str_find(out.path, "#")
+  check ALL {
+    "fragment present": frag >= 0
+    passed {
+      seal np: str = dispatch net_str_clone(dispatch str_slice(out.path, 0, frag))
+      dispatch str_drop(out.path)
+      out.path = np
+    }
+  }
+  seal colon: int = dispatch str_find(hostpart, ":")
+  check ALL {
+    "no explicit port": colon < 0
+    passed {
+      out.host = dispatch net_str_clone(hostpart)
+      check ALL {
+        "https default": out.scheme == "https"
+        passed {
+          out.port = 443
+        }
+      }
+      check ALL {
+        "not https": out.scheme != "https"
+        passed {
+          out.port = 80
+        }
+      }
+      deliver out
+    }
+  }
+  out.host = dispatch net_str_clone(dispatch str_slice(hostpart, 0, colon))
+  cargo n: int = 0
+  cargo i: int = colon + 1
+  until i >= hostpart.len {
+    cargo c: int = convert int(hostpart.ptr[i])
+    check ALL {
+      "not a digit": c < 48 or c > 57
+      passed {
+        deliver out
+      }
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  out.port = n
+  deliver out
+}
+
+-- Parse a non-negative decimal int; -1 when the str is not all digits.
+ship http_atoi(need s: str) -> int {
+  cargo n: int = 0
+  cargo i: int = 0
+  until i >= s.len {
+    cargo c: int = convert int(s.ptr[i])
+    check ALL {
+      "not a digit": c < 48 or c > 57
+      passed {
+        deliver 0 - 1
+      }
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  deliver n
+}
+
+-- Parse a chunked-transfer body into the decoded str.
+ship http_chunk_decode(need body: str) -> str {
+  cargo out: StrBuf = dispatch buf_new()
+  cargo pos: int = 0
+  cargo going: int = 1
+  until going == 0 {
+    seal crlf: int = dispatch str_find(dispatch str_slice(body, pos, body.len), "\r\n")
+    check ALL {
+      "no size line": crlf < 0
+      passed {
+        going = 0
+      }
+    }
+    check ALL {
+      "have size line": going == 1
+      passed {
+        cargo sizeline: str = dispatch str_slice(body, pos, pos + crlf)
+        seal semi: int = dispatch str_find(sizeline, ";")
+        check ALL {
+          "extension present": semi >= 0
+          passed {
+            sizeline = dispatch str_slice(sizeline, 0, semi)
+          }
+        }
+        seal size: int = dispatch http_hex(sizeline)
+        check ALL {
+          "bad chunk size": size < 0
+          passed {
+            going = 0
+          }
+        }
+        check ALL {
+          "last chunk": size == 0
+          passed {
+            going = 0
+          }
+        }
+        check ALL {
+          "copy chunk": going == 1
+          passed {
+            seal start: int = pos + crlf + 2
+            seal stop: int = start + size
+            check ALL {
+              "chunk past end": stop > body.len
+              passed {
+                going = 0
+              }
+            }
+            check ALL {
+              "do copy": going == 1
+              passed {
+                dispatch buf_push_str(addr out, dispatch str_slice(body, start, stop))
+                pos = stop + 2
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  deliver dispatch buf_finish(addr out)
+}
+
+-- Parse a lowercase or uppercase hex string; -1 on any non-hex byte.
+ship http_hex(need s: str) -> int {
+  cargo n: int = 0
+  cargo i: int = 0
+  until i >= s.len {
+    cargo c: int = convert int(s.ptr[i])
+    check ALL {
+      "digit": c >= 48 and c <= 57
+      passed {
+        n = n * 16 + (c - 48)
+      }
+      failed {
+        check ALL {
+          "lower hex": c >= 97 and c <= 102
+          passed {
+            n = n * 16 + (c - 87)
+          }
+          failed {
+            check ALL {
+              "upper hex": c >= 65 and c <= 70
+              passed {
+                n = n * 16 + (c - 55)
+              }
+              failed {
+                deliver 0 - 1
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  deliver n
+}
+
+-- One request/response exchange over an open connection (no redirects).
+-- Returns the parsed response; via = "http".
+ship http_roundtrip(need method: str, need u: Url, need extra: str, need body: str) -> HttpResp {
+  seal fd: int = dispatch net_connect(u.host, u.port)
+  check ALL {
+    "connect failed": fd < 0
+    passed {
+      deliver HttpResp { status = 0 - 1, status_text = dispatch net_str_clone("connect failed"), headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = "http" }
+    }
+  }
+  dispatch net_set_timeout(fd, HTTP_DEFAULT_TIMEOUT)
+
+  -- request head
+  cargo req: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr req, method)
+  dispatch buf_push_str(addr req, " ")
+  dispatch buf_push_str(addr req, u.path)
+  dispatch buf_push_str(addr req, " HTTP/1.1\r\nHost: ")
+  dispatch buf_push_str(addr req, u.host)
+  check ALL {
+    "explicit port needed": u.port != 80 and u.scheme != "https"
+    passed {
+      dispatch buf_push_str(addr req, ":")
+      dispatch buf_push_int(addr req, u.port)
+    }
+  }
+  check ALL {
+    "https port needed": u.port != 443 and u.scheme == "https"
+    passed {
+      dispatch buf_push_str(addr req, ":")
+      dispatch buf_push_int(addr req, u.port)
+    }
+  }
+  dispatch buf_push_str(addr req, "\r\nUser-Agent: ")
+  dispatch buf_push_str(addr req, HTTP_UA)
+  dispatch buf_push_str(addr req, "\r\nAccept: */*\r\nConnection: close\r\n")
+  check ALL {
+    "extra headers": extra.len > 0
+    passed {
+      dispatch buf_push_str(addr req, extra)
+    }
+  }
+  check ALL {
+    "body needs length": body.len > 0
+    passed {
+      dispatch buf_push_str(addr req, "Content-Length: ")
+      dispatch buf_push_int(addr req, body.len)
+      dispatch buf_push_str(addr req, "\r\n")
+    }
+  }
+  dispatch buf_push_str(addr req, "\r\n")
+  check ALL {
+    "attach body": body.len > 0
+    passed {
+      dispatch buf_push_str(addr req, body)
+    }
+  }
+  seal wire: str = dispatch buf_finish(addr req)
+  seal sr: int = dispatch net_send_all(fd, wire)
+  dispatch str_drop(wire)
+  check ALL {
+    "send failed": sr != 0
+    passed {
+      dispatch net_close(fd)
+      deliver HttpResp { status = 0 - 1, status_text = dispatch net_str_clone("send failed"), headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = "http" }
+    }
+  }
+
+  -- read the whole response (Connection: close)
+  cargo all: StrBuf = dispatch buf_new()
+  cargo got: str = dispatch net_recv_some(fd)
+  cargo err: int = 0
+  until got.len == 0 {
+    dispatch buf_push_str(addr all, got)
+    dispatch str_drop(got)
+    got = dispatch net_recv_some(fd)
+  }
+  dispatch net_close(fd)
+  check ALL {
+    "empty reply": all.len == 0
+    passed {
+      err = 1
+    }
+  }
+  check ALL {
+    "recv error": err == 1
+    passed {
+      dispatch buf_free(addr all)
+      deliver HttpResp { status = 0 - 1, status_text = dispatch net_str_clone("empty reply"), headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = dispatch net_str_clone("http") }
+    }
+  }
+  seal raw: str = dispatch buf_finish(addr all)
+
+  -- split headers from body
+  seal hend: int = dispatch str_find(raw, "\r\n\r\n")
+  check ALL {
+    "no header terminator": hend < 0
+    passed {
+      dispatch str_drop(raw)
+      deliver HttpResp { status = 0 - 1, status_text = dispatch net_str_clone("malformed response"), headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = dispatch net_str_clone("http") }
+    }
+  }
+  seal head: str = dispatch str_slice(raw, 0, hend)
+  seal bodyraw: str = dispatch str_slice(raw, hend + 4, raw.len)
+
+  -- status line
+  cargo sl_end: int = dispatch str_find(head, "\r\n")
+  check ALL {
+    "no status line": sl_end < 0
+    passed {
+      sl_end = head.len
+    }
+  }
+  seal statusline: str = dispatch str_slice(head, 0, sl_end)
+  seal sp1: int = dispatch str_find(statusline, " ")
+  cargo sp2: int = 0 - 1
+  check ALL {
+    "status line has version and code": sp1 >= 0
+    passed {
+      sp2 = dispatch str_find(dispatch str_slice(statusline, sp1 + 1, statusline.len), " ")
+    }
+  }
+  cargo codestr: str = str { ptr = nowhere, len = 0 }
+  check ALL {
+    "extract code": sp1 >= 0
+    passed {
+      check ALL {
+        "code has reason": sp2 > 0
+        passed {
+          codestr = dispatch str_slice(statusline, sp1 + 1, sp1 + 1 + sp2)
+        }
+        failed {
+          codestr = dispatch str_slice(statusline, sp1 + 1, statusline.len)
+        }
+      }
+    }
+  }
+  seal code: int = dispatch http_atoi(codestr)
+  cargo reasonown: str = str { ptr = nowhere, len = 0 }
+  check ALL {
+    "reason present": sp1 >= 0
+    passed {
+      check ALL {
+        "reason after code": sp2 > 0
+        passed {
+          reasonown = dispatch net_str_clone(dispatch str_slice(statusline, sp1 + 1 + sp2 + 1, statusline.len))
+        }
+      }
+    }
+  }
+  check ALL {
+    "reason empty fallback": reasonown.len == 0 and sp1 >= 0
+    passed {
+      reasonown = dispatch net_str_clone(dispatch str_slice(statusline, sp1 + 1, statusline.len))
+    }
+  }
+
+  seal hdrs: str = dispatch net_str_clone(dispatch str_slice(head, sl_end + 2, head.len))
+
+  -- body framing: chunked, content-length, or until EOF
+  seal te: str = dispatch resp_header(HttpResp { status = code, status_text = reasonown, headers = hdrs, body = str { ptr = nowhere, len = 0 }, via = str { ptr = nowhere, len = 0 } }, "transfer-encoding")
+  seal telow: str = dispatch ci_lower(te)
+  dispatch str_drop(te)
+  cargo chunked: int = 0
+  check ALL {
+    "chunked encoding": dispatch str_find(telow, "chunked") >= 0
+    passed {
+      chunked = 1
+    }
+  }
+  dispatch str_drop(telow)
+  cargo bodyout: str = dispatch net_str_clone(bodyraw)
+  check ALL {
+    "decode chunked": chunked == 1
+    passed {
+      dispatch str_drop(bodyout)
+      bodyout = dispatch http_chunk_decode(bodyraw)
+    }
+  }
+  check ALL {
+    "content length": chunked == 0
+    passed {
+      seal cl: str = dispatch resp_header(HttpResp { status = code, status_text = reasonown, headers = hdrs, body = str { ptr = nowhere, len = 0 }, via = str { ptr = nowhere, len = 0 } }, "content-length")
+      dispatch str_drop(cl)
+      seal n: int = dispatch http_atoi(cl)
+      check ALL {
+        "clamp to content-length": n > 0 and n < bodyout.len
+        passed {
+          bodyout = dispatch str_slice(bodyout, 0, n)
+        }
+      }
+    }
+  }
+  check ALL {
+    "no reason at all": sp1 < 0
+    passed {
+      reasonown = dispatch net_str_clone(statusline)
+    }
+  }
+  dispatch str_drop(raw)
+  deliver HttpResp { status = code, status_text = reasonown, headers = hdrs, body = bodyout, via = dispatch net_str_clone("http") }
+}
+
+-- Resolve a Location header against the URL it came from.
+ship http_resolve_loc(need base: Url, need loc: str) -> str {
+  check ALL {
+    "absolute": dispatch str_find(loc, "://") > 0
+    passed {
+      deliver loc
+    }
+  }
+  check ALL {
+    "root relative": dispatch str_slice(loc, 0, 1) == "/"
+    passed {
+      cargo b: StrBuf = dispatch buf_new()
+      dispatch buf_push_str(addr b, base.scheme)
+      dispatch buf_push_str(addr b, "://")
+      dispatch buf_push_str(addr b, base.host)
+      check ALL {
+        "keep custom port": base.port != 80 and base.scheme != "https"
+        passed {
+          dispatch buf_push_str(addr b, ":")
+          dispatch buf_push_int(addr b, base.port)
+        }
+      }
+      dispatch buf_push_str(addr b, loc)
+      deliver dispatch buf_finish(addr b)
+    }
+  }
+  -- relative path: join against the base directory
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr b, base.scheme)
+  dispatch buf_push_str(addr b, "://")
+  dispatch buf_push_str(addr b, base.host)
+  dispatch buf_push_str(addr b, "/")
+  dispatch buf_push_str(addr b, loc)
+  deliver dispatch buf_finish(addr b)
+}
+
+-- Full request with redirect following (up to HTTP_MAX_REDIRECTS).
+ship http_request(need method: str, need url: str, need extra: str, need body: str) -> HttpResp {
+  cargo cur: str = dispatch net_str_clone(url)
+  cargo r: HttpResp = HttpResp { status = 0 - 1, status_text = "not run", headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = "http" }
+  cargo attempts: int = 0
+  cargo going: int = 1
+  until going == 0 {
+    seal u: Url = dispatch http_parse_url(cur)
+    check ALL {
+      "bad url": u.host.len == 0
+      passed {
+        going = 0
+      }
+    }
+    check ALL {
+      "https needs std/web": u.scheme == "https"
+      passed {
+        going = 0
+      }
+    }
+    check ALL {
+      "plain http only": u.scheme != "http"
+      passed {
+        going = 0
+      }
+    }
+    check ALL {
+      "run request": going == 1
+      passed {
+        r = dispatch http_roundtrip(method, u, extra, body)
+        cargo redirect: int = 0
+        check ALL {
+          "moved": r.status == 301 or r.status == 302 or r.status == 303 or r.status == 307 or r.status == 308
+          passed {
+            redirect = 1
+          }
+        }
+        check ALL {
+          "follow redirect": redirect == 1
+          passed {
+            check ALL {
+              "too many redirects": attempts >= HTTP_MAX_REDIRECTS
+              passed {
+                going = 0
+              }
+            }
+            check ALL {
+              "still following": going == 1
+              passed {
+                seal loc: str = dispatch resp_header(r, "location")
+                check ALL {
+                  "missing location": loc.len == 0
+                  passed {
+                    going = 0
+                  }
+                }
+                check ALL {
+                  "next hop": going == 1
+                  passed {
+                    -- build the next url first: u.host/u.path alias cur, so
+                    -- cur must stay alive until the new url exists
+                    seal next: str = dispatch http_resolve_loc(u, loc)
+                    dispatch str_drop(cur)
+                    cur = next
+                    dispatch str_drop(loc)
+                    dispatch net_resp_drop(r)
+                    attempts = attempts + 1
+                  }
+                }
+              }
+            }
+          }
+        }
+        check ALL {
+          "done": redirect == 0
+          passed {
+            going = 0
+          }
+        }
+      }
+    }
+  }
+  deliver r
+}
+
+-- GET a plain-HTTP URL. Follows redirects.
+ship http_get(need url: str) -> HttpResp {
+  deliver dispatch http_request("GET", url, str { ptr = nowhere, len = 0 }, str { ptr = nowhere, len = 0 })
+}
+
+-- GET with extra request headers (CRLF-separated "Name: value" lines).
+ship http_get_h(need url: str, need extra: str) -> HttpResp {
+  deliver dispatch http_request("GET", url, extra, str { ptr = nowhere, len = 0 })
+}
+
+-- POST a body with a content type. Follows redirects.
+ship http_post(need url: str, need ctype: str, need body: str) -> HttpResp {
+  seal extra: str = dispatch str_concat("Content-Type: ", ctype)
+  seal line: str = dispatch str_concat(extra, "\r\n")
+  seal r: HttpResp = dispatch http_request("POST", url, line, body)
+  dispatch str_drop(extra)
+  dispatch str_drop(line)
+  deliver r
+}
+
+-- POST with additional extra headers.
+ship http_post_h(need url: str, need ctype: str, need extra: str, need body: str) -> HttpResp {
+  seal ct: str = dispatch str_concat("Content-Type: ", ctype)
+  seal line: str = dispatch str_concat(ct, "\r\n")
+  seal all: str = dispatch str_concat(line, extra)
+  seal r: HttpResp = dispatch http_request("POST", url, all, body)
+  dispatch str_drop(ct)
+  dispatch str_drop(line)
+  dispatch str_drop(all)
+  deliver r
+}
+
+-- PUT a body with a content type. Follows redirects.
+ship http_put(need url: str, need ctype: str, need body: str) -> HttpResp {
+  seal extra: str = dispatch str_concat("Content-Type: ", ctype)
+  seal line: str = dispatch str_concat(extra, "\r\n")
+  seal r: HttpResp = dispatch http_request("PUT", url, line, body)
+  dispatch str_drop(extra)
+  dispatch str_drop(line)
+  deliver r
+}
+
+-- DELETE a URL. Follows redirects.
+ship http_delete(need url: str) -> HttpResp {
+  deliver dispatch http_request("DELETE", url, str { ptr = nowhere, len = 0 }, str { ptr = nowhere, len = 0 })
+}

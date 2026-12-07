@@ -1,0 +1,72 @@
+-- tests/time/format.truck — date_iso / date_iso_utc / date_http produce the
+-- exact documented formats (including zero-padding and the offset forms)
+import "../../std/io.truck"
+import "../../std/time.truck"
+
+cargo failures: int = 0
+
+ship checkthat(need name: str, need good: bool) -> void {
+  if not good {
+    failures = failures + 1
+    dispatch report("FAIL: ")
+    dispatch report(name)
+    dispatch report("\n")
+  }
+  deliver
+}
+
+ship main() -> int {
+  -- log format
+  seal a: DateTime = dispatch date_utc(1234567890)
+  seal s1: str = dispatch date_iso(a)
+  dispatch checkthat("iso 1234567890", s1 == "2009-02-13 23:31:30")
+  dispatch str_drop(s1)
+
+  seal b: DateTime = dispatch date_utc(0)
+  seal s2: str = dispatch date_iso(b)
+  dispatch checkthat("iso epoch", s2 == "1970-01-01 00:00:00")
+  dispatch str_drop(s2)
+
+  -- RFC 3339: gmtoff 0 -> Z suffix
+  seal s3: str = dispatch date_iso_utc(a)
+  dispatch checkthat("iso_utc Z", s3 == "2009-02-13T23:31:30Z")
+  dispatch str_drop(s3)
+
+  -- RFC 3339 with a synthetic +05:30 offset (19800 seconds)
+  cargo c: DateTime = a
+  c.gmtoff = 19800
+  seal s4: str = dispatch date_iso_utc(c)
+  dispatch checkthat("iso_utc +05:30", s4 == "2009-02-13T23:31:30+05:30")
+  dispatch str_drop(s4)
+
+  -- RFC 3339 with a synthetic -08:00 offset
+  cargo d: DateTime = a
+  d.gmtoff = 0 - 28800
+  seal s5: str = dispatch date_iso_utc(d)
+  dispatch checkthat("iso_utc -08:00", s5 == "2009-02-13T23:31:30-08:00")
+  dispatch str_drop(s5)
+
+  -- HTTP-date
+  seal s6: str = dispatch date_http(a)
+  dispatch checkthat("http 1234567890", s6 == "Fri, 13 Feb 2009 23:31:30 GMT")
+  dispatch str_drop(s6)
+
+  seal s7: str = dispatch date_http(b)
+  dispatch checkthat("http epoch", s7 == "Thu, 01 Jan 1970 00:00:00 GMT")
+  dispatch str_drop(s7)
+
+  -- zero padding through the pad2 / pad4 helpers
+  seal e: DateTime = dispatch date_utc(2208988800 + 5)
+  seal s8: str = dispatch date_iso(e)
+  dispatch checkthat("iso pads", s8 == "2040-01-01 00:00:05")
+  dispatch str_drop(s8)
+
+  check ALL {
+    "no failures": failures == 0
+    passed {
+      dispatch report("format: all ok\n")
+      deliver 0
+    }
+  }
+  deliver 1
+}

@@ -1,0 +1,10 @@
+ship f() -> void {
+  deliver
+}
+ship main() -> void {
+  dispatch ALL {
+    cargo x: int = 1
+    dispatch f()
+  }
+  deliver
+}

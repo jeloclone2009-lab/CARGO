@@ -1,0 +1,6 @@
+ship main() -> int {
+  cargo x: int = 1
+  route a in x {
+  }
+  deliver 0
+}

@@ -1,0 +1,4 @@
+-- wrong main forms
+ship main(need argc: int32, want x: int = 0) -> int {
+  deliver argc
+}

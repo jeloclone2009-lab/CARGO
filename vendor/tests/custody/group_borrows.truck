@@ -1,0 +1,42 @@
+import "../../std/io.truck"
+
+-- Borrows across a 'dispatch ALL' group (v1.5): a transit_mut borrow may not
+-- overlap any other use of the same resource in another member
+-- (errors/group_borrow_conflict), but distinct roots are fine and plain
+-- by-value heap arguments of the same resource are allowed when each member
+-- writes its own slot.
+
+ship fill(need xs: transit_mut slice<int>, need i: int, need v: int) -> void {
+  xs[i] = v
+  deliver
+}
+
+ship total(need xs: transit slice<int>, need out: slice<int>, need slot: int) -> void {
+  cargo s: int = 0
+  cargo i: int = 0
+  until i >= xs.len {
+    s = s + xs[i]
+    i = i + 1
+  }
+  out[slot] = s
+  deliver
+}
+
+ship main() -> int {
+  cargo a: slice<int> = make int[3]
+  cargo b: slice<int> = make int[2]
+  cargo sums: slice<int> = make int[2]
+
+  dispatch ALL {
+    fill(a, 1, 7)
+    fill(b, 1, 9)                         -- distinct roots: no conflict
+  }
+  dispatch ALL {
+    total(a, sums, 0)
+    total(b, sums, 1)                     -- immutable borrows + disjoint slots
+  }
+  dispatch report("sums ")
+  dispatch print_int(sums[0] + sums[1])   -- 7 + 9
+  dispatch report("\n")
+  deliver 0
+}

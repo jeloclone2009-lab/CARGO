@@ -1,0 +1,56 @@
+-- tests/programs/control_loop.truck — loops, break/continue, nesting
+import "../../std/io.truck"
+
+ship main() -> int {
+  cargo i: int = 0
+  cargo total: int = 0
+  loop i < 10 {
+    if i % 2 == 0 {
+      i = i + 1
+      continue
+    }
+    total = total + i
+    i = i + 1
+  }
+  dispatch print_int(total)
+  dispatch report("\n")
+  cargo j: int = 0
+  loop {
+    if j >= 3 {
+      break
+    }
+    j = j + 1
+  }
+  dispatch print_int(j)
+  dispatch report("\n")
+  cargo a: int = 0
+  cargo sum: int = 0
+  loop a < 3 {
+    cargo b: int = 0
+    loop b < 4 {
+      if b == 2 {
+        b = b + 1
+        continue
+      }
+      if b == 3 {
+        break
+      }
+      sum = sum + 1
+      b = b + 1
+    }
+    a = a + 1
+  }
+  dispatch print_int(sum)
+  dispatch report("\n")
+  cargo k: int = 0
+  loop k < 100 {
+    cargo m: int = k * 2
+    if m > 20 {
+      break
+    }
+    k = k + 1
+  }
+  dispatch print_int(k)
+  dispatch report("\n")
+  deliver 0
+}

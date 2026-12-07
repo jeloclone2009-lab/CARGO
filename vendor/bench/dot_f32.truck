@@ -1,0 +1,40 @@
+-- bench/dot_f32.truck — float32 dot product: arithmetic + SIMD (roadmap §20.1)
+-- Expected: "dot_f32 sum <int>" (truncated f32 accumulator; identical in all
+-- three twins: sequential f32 adds, no FMA contraction anywhere)
+import "../std/io.truck"
+
+seal N: int = 4000000
+seal PASSES: int = 50
+
+ship main() -> int {
+  cargo a: slice<float32> = make float32[N]
+  cargo b: slice<float32> = make float32[N]
+  cargo i: int = 0
+  until i >= N {
+    a[i] = convert float32(i % 97) * 0.001
+    b[i] = convert float32(i % 89) * 0.001
+    i = i + 1
+  }
+  cargo p: int = 0
+  until p >= PASSES {
+    cargo acc: float32 = 0.0
+    cargo j: int = 0
+    until j >= N {
+      acc = acc + a[j] * b[j]
+      j = j + 1
+    }
+    p = p + 1
+  }
+  cargo acc2: float32 = 0.0
+  cargo j2: int = 0
+  until j2 >= N {
+    acc2 = acc2 + a[j2] * b[j2]
+    j2 = j2 + 1
+  }
+  dispatch report("dot_f32 sum ")
+  dispatch print_int(convert int(acc2))
+  dispatch report("\n")
+  drop a
+  drop b
+  deliver 0
+}

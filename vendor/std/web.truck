@@ -1,0 +1,86 @@
+-- std/web.truck — requests-style HTTP(S) facade
+--
+-- One API for plain HTTP (raw sockets via std/http.truck) and HTTPS
+-- (libcurl via std/curl.truck), dispatched on the URL scheme. Link with
+-- -lcurl when your program imports this module.
+--
+--   seal r: HttpResp = dispatch web_get("https://example.com/")
+--   check ALL { "status": r.status == 200 passed { dispatch report(r.body) } }
+--
+--   seal r2: HttpResp = dispatch web_post("https://api.example/v1",
+--                                         "application/json", "{}")
+
+import "http.truck"
+import "curl.truck"
+import "net.truck"
+import "str.truck"
+
+-- All-purpose request: method, url, extra headers (CRLF lines), body.
+ship web_request(need method: str, need url: str, need extra: str, need body: str) -> HttpResp {
+  seal u: Url = dispatch http_parse_url(url)
+  check ALL {
+    "unknown scheme": u.scheme != "http" and u.scheme != "https"
+    passed {
+      dispatch http_url_drop(u)
+      deliver HttpResp { status = 0 - 1, status_text = dispatch net_str_clone("unsupported scheme"), headers = str { ptr = nowhere, len = 0 }, body = str { ptr = nowhere, len = 0 }, via = str { ptr = nowhere, len = 0 } }
+    }
+  }
+  check ALL {
+    "https": u.scheme == "https"
+    passed {
+      seal r: HttpResp = dispatch https_roundtrip(method, url, extra, body)
+      dispatch http_url_drop(u)
+      deliver r
+    }
+  }
+  seal r: HttpResp = dispatch http_request(method, url, extra, body)
+  dispatch http_url_drop(u)
+  deliver r
+}
+
+-- GET a URL over http:// or https://.
+ship web_get(need url: str) -> HttpResp {
+  deliver dispatch web_request("GET", url, str { ptr = nowhere, len = 0 }, str { ptr = nowhere, len = 0 })
+}
+
+-- GET with extra request headers.
+ship web_get_h(need url: str, need extra: str) -> HttpResp {
+  deliver dispatch web_request("GET", url, extra, str { ptr = nowhere, len = 0 })
+}
+
+-- POST a body with a content type.
+ship web_post(need url: str, need ctype: str, need body: str) -> HttpResp {
+  seal ct: str = dispatch str_concat("Content-Type: ", ctype)
+  seal extra: str = dispatch str_concat(ct, "\r\n")
+  seal r: HttpResp = dispatch web_request("POST", url, extra, body)
+  dispatch str_drop(ct)
+  dispatch str_drop(extra)
+  deliver r
+}
+
+-- POST with a content type and additional extra headers.
+ship web_post_h(need url: str, need ctype: str, need extra: str, need body: str) -> HttpResp {
+  seal ct: str = dispatch str_concat("Content-Type: ", ctype)
+  seal line: str = dispatch str_concat(ct, "\r\n")
+  seal all: str = dispatch str_concat(line, extra)
+  seal r: HttpResp = dispatch web_request("POST", url, all, body)
+  dispatch str_drop(ct)
+  dispatch str_drop(line)
+  dispatch str_drop(all)
+  deliver r
+}
+
+-- PUT a body with a content type.
+ship web_put(need url: str, need ctype: str, need body: str) -> HttpResp {
+  seal ct: str = dispatch str_concat("Content-Type: ", ctype)
+  seal extra: str = dispatch str_concat(ct, "\r\n")
+  seal r: HttpResp = dispatch web_request("PUT", url, extra, body)
+  dispatch str_drop(ct)
+  dispatch str_drop(extra)
+  deliver r
+}
+
+-- DELETE a URL.
+ship web_delete(need url: str) -> HttpResp {
+  deliver dispatch web_request("DELETE", url, str { ptr = nowhere, len = 0 }, str { ptr = nowhere, len = 0 })
+}

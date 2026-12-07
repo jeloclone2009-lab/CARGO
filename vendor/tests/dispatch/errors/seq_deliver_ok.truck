@@ -1,0 +1,5 @@
+ship main() -> int {
+  dispatch {
+    deliver 5
+  }
+}

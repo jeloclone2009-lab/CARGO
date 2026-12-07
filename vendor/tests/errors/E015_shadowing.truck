@@ -1,0 +1,9 @@
+-- E015: no shadowing in enclosing scopes
+cargo g: int = 1
+
+ship main() -> void {
+  cargo x: int = g
+  {
+    cargo x: int = 2
+  }
+}

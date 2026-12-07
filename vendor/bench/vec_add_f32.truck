@@ -1,0 +1,40 @@
+-- bench/vec_add_f32.truck — float32 vector addition: memory throughput (v1.7 float32 arrays)
+-- Expected: "vec_add_f32 sum 164326400" (checksum via saturating int casts)
+import "../std/io.truck"
+
+seal N: int = 4000000
+seal PASSES: int = 50
+
+ship main() -> int {
+  cargo a: slice<float32> = make float32[N]
+  cargo b: slice<float32> = make float32[N]
+  cargo c: slice<float32> = make float32[N]
+  cargo i: int = 0
+  until i >= N {
+    a[i] = convert float32(i % 97)
+    b[i] = convert float32(i % 89)
+    i = i + 1
+  }
+  cargo p: int = 0
+  until p >= PASSES {
+    cargo j: int = 0
+    until j >= N {
+      c[j] = a[j] + b[j]
+      j = j + 1
+    }
+    p = p + 1
+  }
+  cargo sum: int = 0
+  cargo k: int = 0
+  until k >= N {
+    sum = sum + convert int(c[k])
+    k = k + 1
+  }
+  dispatch report("vec_add_f32 sum ")
+  dispatch print_int(sum)
+  dispatch report("\n")
+  drop a
+  drop b
+  drop c
+  deliver 0
+}

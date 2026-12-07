@@ -1,0 +1,5 @@
+-- import argument must be a string
+import 5
+
+ship main() -> void {
+}

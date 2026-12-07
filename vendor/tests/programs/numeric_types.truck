@@ -1,0 +1,108 @@
+-- tests/programs/numeric_types.truck — v1.7 numeric foundation:
+-- fixed-width ints, wrapping arithmetic, bitwise ops, shifts, saturating conversions
+import "../../std/io.truck"
+
+extern ship printf(need f: ptr<byte>, need v: float) -> int32
+
+ship main() -> int {
+  -- widths: declarations fit, arithmetic wraps
+  seal a: int8 = 127
+  seal b: int8 = a + 1                -- the literal 1 adapts to int8; 127 + 1 wraps
+  dispatch print_int(convert int(b))  -- -128
+  dispatch report("\n")
+  seal u: uint8 = 255
+  seal u2: uint8 = u + 1              -- wraps: 0
+  dispatch print_int(convert int(u2))
+  dispatch report("\n")
+  seal w: int16 = 32767
+  dispatch print_int(convert int(w + 1))   -- wraps: -32768
+  dispatch report("\n")
+  seal h: uint16 = 65535
+  dispatch print_int(convert int(h + 1))   -- wraps: 0
+  dispatch report("\n")
+  seal lo: uint32 = 4294967295
+  dispatch print_int(convert int(lo + 1))  -- wraps: 0
+  dispatch report("\n")
+
+  -- the aliases are the same type: interchangeable, no conversions inserted
+  seal i64: int64 = 9223372036854775807
+  seal alsoint: int = i64
+  dispatch print_int(alsoint + 1)     -- wraps to the minimum
+  dispatch report("\n")
+  seal f64: float64 = 2.5
+  seal ff: float = f64
+  dispatch printf("%f\n".ptr, ff)
+  seal b8: uint8 = 200
+  seal bb: byte = b8
+  dispatch print_int(convert int(bb))
+  dispatch report("\n")
+
+  -- literals adapt; float32 rounds at compile time like a C float suffix
+  seal c: int8 = -1
+  dispatch print_int(convert int(c + 1))   -- 0
+  dispatch report("\n")
+  seal f32: float32 = 2.5
+  dispatch printf("%f\n".ptr, convert float(f32 + 1))          -- 3.500000
+  dispatch print_int(convert int(convert float32(16777216.0) + 1.0))  -- 2^24 + 1 is not representable in float32
+  dispatch report("\n")
+  dispatch printf("%.1f\n".ptr, convert float(convert float32(0.1)))  -- 0.1 prints as 0.1
+  seal big: int32 = 2147483647
+  dispatch print_int(convert int(big + 1))  -- wraps: -2147483648
+  dispatch report("\n")
+
+  -- bitwise words
+  seal x: int = 240                   -- 0xF0
+  dispatch print_int(x band 15)       -- 0
+  dispatch report("\n")
+  dispatch print_int(x bor 15)        -- 255
+  dispatch report("\n")
+  dispatch print_int(x bxor 255)      -- 15
+  dispatch report("\n")
+  dispatch print_int(bnot 0)          -- -1
+  dispatch report("\n")
+  dispatch print_int(bnot x band 255) -- 15
+  dispatch report("\n")
+  seal m: uint8 = 240
+  dispatch print_int(convert int(m band 15))
+  dispatch report("\n")
+  dispatch print_int(convert int(m bor 15))
+  dispatch report("\n")
+
+  -- shifts; shr is arithmetic for signed, logical for unsigned
+  dispatch print_int(1 shl 10)        -- 1024
+  dispatch report("\n")
+  dispatch print_int(-16 shr 2)       -- -4 (sign fill)
+  dispatch report("\n")
+  dispatch print_int(convert int(convert uint8(240) shr 2))   -- 60 (zero fill)
+  dispatch report("\n")
+  dispatch print_int(convert int(convert uint8(200) shl 1))   -- 144 (wraps)
+  dispatch report("\n")
+  dispatch print_int(1 shl 2 + 1)     -- shl binds looser than +: 1 shl 3 = 8
+  dispatch report("\n")
+  dispatch print_int(2 + 3 shl 1)     -- (2 + 3) shl 1 = 10
+  dispatch report("\n")
+  dispatch print_int(convert int(1 shl 3 band 12))   -- 8 band 12 = 8
+  dispatch report("\n")
+
+  -- saturating float -> int conversions
+  dispatch print_int(convert int(3.99))            -- 3
+  dispatch report("\n")
+  dispatch print_int(convert int(-3.99))           -- -3
+  dispatch report("\n")
+  dispatch print_int(convert int(convert int8(300.5)))   -- saturates at 127
+  dispatch report("\n")
+  dispatch print_int(convert int(convert int8(-300.5)))  -- saturates at -128
+  dispatch report("\n")
+  dispatch print_int(convert int(convert uint8(-5.5)))   -- saturates at 0
+  dispatch report("\n")
+  dispatch print_int(convert int(convert uint8(300.5)))  -- saturates at 255
+  dispatch report("\n")
+  dispatch print_int(convert int(0.0 / 0.0))             -- NaN -> 0
+  dispatch report("\n")
+  dispatch print_int(convert int(convert uint16(70000.2)))  -- saturates at 65535
+  dispatch report("\n")
+  dispatch printf("%f\n".ptr, convert float(convert float32(2.5)))
+  dispatch print_int(convert int(convert int32(2147483648.0)))  -- saturates at int32 max
+  dispatch report("\n")
+  deliver 0
+}

@@ -1,0 +1,7 @@
+-- tests/programs/exit_code.truck — main -> int maps to the process exit code
+import "../../std/io.truck"
+
+ship main() -> int {
+  dispatch report("bye\n")
+  deliver 42
+}

@@ -1,0 +1,5 @@
+-- E005: cannot reassign a seal binding
+ship main() -> void {
+  seal x: int = 1
+  x = 2
+}

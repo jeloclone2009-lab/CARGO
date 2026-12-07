@@ -1,0 +1,44 @@
+-- tests/programs/control_if.truck — nested if/else, deep branches
+import "../../std/io.truck"
+
+ship classify(need n: int) -> str {
+  if n < 0 {
+    deliver "neg"
+  }
+  if n == 0 {
+    deliver "zero"
+  }
+  if n < 10 {
+    if n % 2 == 0 {
+      deliver "small even"
+    }
+    deliver "small odd"
+  }
+  deliver "big"
+}
+
+ship main() -> int {
+  dispatch report(dispatch classify(0 - 5))
+  dispatch report("\n")
+  dispatch report(dispatch classify(0))
+  dispatch report("\n")
+  dispatch report(dispatch classify(4))
+  dispatch report("\n")
+  dispatch report(dispatch classify(7))
+  dispatch report("\n")
+  dispatch report(dispatch classify(100))
+  dispatch report("\n")
+  cargo x: int = 0
+  if true {
+    if true {
+      if false {
+        x = 1
+      } else {
+        x = 2
+      }
+    }
+  }
+  dispatch print_int(x)
+  dispatch report("\n")
+  deliver 0
+}

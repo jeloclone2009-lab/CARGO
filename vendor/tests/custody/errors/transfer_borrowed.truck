@@ -1,0 +1,9 @@
+ship f(need x: ptr<int>) -> void {
+  cargo y: ptr<int> = transfer x
+  deliver
+}
+ship main() -> int {
+  cargo p: ptr<int> = make int
+  dispatch f(p)
+  deliver 0
+}

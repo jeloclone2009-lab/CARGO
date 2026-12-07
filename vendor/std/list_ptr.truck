@@ -1,0 +1,50 @@
+-- std/list_ptr.truck — growable list of ptr<byte> (convert to your pointer type) (monomorphic; no generics yet)
+record ListPtr {
+  data: slice<ptr<byte>>,
+  len: int
+}
+
+ship listptr_new() -> ListPtr {
+  deliver ListPtr { data = make ptr<byte>[0], len = 0 }
+}
+
+ship listptr_push(need l: ptr<ListPtr>, need v: ptr<byte>) -> void {
+  check ALL {
+    "l^.len == l^.data.len": l^.len == l^.data.len
+    passed {
+      cargo newcap: int = l^.data.len * 2
+      check ALL {
+        "newcap < 8": newcap < 8
+        passed {
+          newcap = 8
+        }
+      }
+      seal nd: slice<ptr<byte>> = make ptr<byte>[newcap]
+      cargo i: int = 0
+      until i >= l^.len {
+        nd[i] = l^.data[i]
+        i = i + 1
+      }
+      drop l^.data
+      l^.data = nd
+    }
+  }
+  l^.data[l^.len] = v
+  l^.len = l^.len + 1
+  deliver
+}
+
+ship listptr_get(need l: ptr<ListPtr>, need i: int) -> ptr<byte> {
+  deliver l^.data[i]
+}
+
+ship listptr_set(need l: ptr<ListPtr>, need i: int, need v: ptr<byte>) -> void {
+  l^.data[i] = v
+  deliver
+}
+
+ship listptr_free(need l: ptr<ListPtr>) -> void {
+  drop l^.data
+  l^.len = 0
+  deliver
+}

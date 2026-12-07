@@ -1,0 +1,6 @@
+-- extern dedup requires the same signature
+extern ship f2(need a: int) -> int
+extern ship f2(need a: int32) -> int
+
+ship main() -> void {
+}

@@ -1,0 +1,49 @@
+import "../../std/io.truck"
+
+ship main() -> int {
+  cargo ok: bool = true
+  cargo bad: bool = false
+  check ALL {
+    "Outer": ok
+    group customer ALL {
+      "Customer exists": ok
+      "Customer verified": ok
+    }
+    group payment ANY {
+      "Cash": bad
+      "Card": ok
+    }
+    group security NONE {
+      "Blocked": bad
+      "Suspended": bad
+    }
+    passed {
+      dispatch report("all good ")
+      dispatch print_int(result.total)
+      dispatch report(" ")
+      dispatch print_int(result.passed)
+      dispatch report("\n")
+    }
+    failed {
+      dispatch report("bad\n")
+    }
+  }
+  check ALL {
+    group g1 ALL {
+      "x": true
+    }
+    group g2 ANY {
+      "y": false
+    }
+    failed {
+      dispatch report("group failed ")
+      dispatch print_int(result.failed)
+      dispatch report(" ")
+      dispatch report(result.failures[0].name)
+      dispatch report(" ")
+      dispatch print_int(result.failures[0].requirement_index)
+      dispatch report("\n")
+    }
+  }
+  deliver 0
+}

@@ -1,0 +1,148 @@
+-- std/str.truck — string helpers (Logistics v1.1)
+-- Strings are { ptr, len } views. Functions that return new strings allocate
+-- with make; release them with str_drop.
+
+extern ship strlen(need s: ptr<byte>) -> int
+extern ship memcpy(need dst: ptr<byte>, need src: ptr<byte>, need n: int) -> ptr<byte>
+
+ship str_empty() -> str {
+  deliver str { ptr = nowhere, len = 0 }
+}
+
+ship str_from_cstr(need p: ptr<byte>) -> str {
+  check ALL {
+    "p == nowhere": p == nowhere
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  deliver str { ptr = p, len = dispatch strlen(p) }
+}
+
+ship str_eq(need a: str, need b: str) -> bool {
+  deliver a == b
+}
+
+-- New heap string (NUL-terminated for C convenience); free with str_drop.
+ship str_concat(need a: str, need b: str) -> str {
+  seal total: int = a.len + b.len
+  seal buf: slice<byte> = make byte[total + 1]
+  check ALL {
+    "a.len > 0": a.len > 0
+    passed {
+      dispatch memcpy(buf.ptr, a.ptr, a.len)
+    }
+  }
+  check ALL {
+    "b.len > 0": b.len > 0
+    passed {
+      dispatch memcpy(addr buf[a.len], b.ptr, b.len)
+    }
+  }
+  deliver str { ptr = buf.ptr, len = total }
+}
+
+-- View of s[from, to). Indices are clamped. No allocation.
+ship str_slice(need s: str, need from: int, need to: int) -> str {
+  cargo a: int = from
+  cargo b: int = to
+  check ALL {
+    "a < 0": a < 0
+    passed {
+      a = 0
+    }
+  }
+  check ALL {
+    "b > s.len": b > s.len
+    passed {
+      b = s.len
+    }
+  }
+  check ALL {
+    "a >= b": a >= b
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  deliver str { ptr = addr s.ptr[a], len = b - a }
+}
+
+-- Decimal text of n as a new heap string.
+ship str_from_int(need n: int) -> str {
+  seal tmp: slice<byte> = make byte[24]
+  cargo i: int = 24
+  cargo v: int = n
+  until v == 0 {
+    cargo d: int = v % 10
+    check ALL {
+      "d < 0": d < 0
+      passed {
+        d = 0 - d
+      }
+    }
+    i = i - 1
+    tmp[i] = convert byte(convert int('0') + d)
+    v = v / 10
+  }
+  check ALL {
+    "n == 0": n == 0
+    passed {
+      i = i - 1
+      tmp[i] = '0'
+    }
+  }
+  check ALL {
+    "n < 0": n < 0
+    passed {
+      i = i - 1
+      tmp[i] = '-'
+    }
+  }
+  seal len: int = 24 - i
+  seal out: slice<byte> = make byte[len + 1]
+  dispatch memcpy(out.ptr, addr tmp[i], len)
+  drop tmp
+  deliver str { ptr = out.ptr, len = len }
+}
+
+-- Index of the first occurrence of needle in hay, or -1.
+ship str_find(need hay: str, need needle: str) -> int {
+  check ALL {
+    "needle.len == 0": needle.len == 0
+    passed {
+      deliver 0
+    }
+  }
+  cargo i: int = 0
+  until i + needle.len > hay.len {
+    cargo j: int = 0
+    until (not (j < needle.len and hay.ptr[i + j] == needle.ptr[j])) {
+      j = j + 1
+    }
+    check ALL {
+      "j == needle.len": j == needle.len
+      passed {
+        deliver i
+      }
+    }
+    i = i + 1
+  }
+  deliver 0 - 1
+}
+
+-- NUL-terminated heap copy, for passing to C. Free with drop.
+ship str_to_cstr(need s: str) -> ptr<byte> {
+  seal out: slice<byte> = make byte[s.len + 1]
+  check ALL {
+    "s.len > 0": s.len > 0
+    passed {
+      dispatch memcpy(out.ptr, s.ptr, s.len)
+    }
+  }
+  deliver out.ptr
+}
+
+ship str_drop(need s: str) -> void {
+  drop s.ptr
+  deliver
+}

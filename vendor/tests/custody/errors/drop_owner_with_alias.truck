@@ -1,0 +1,11 @@
+import "../../../std/io.truck"
+
+-- E033: the same rule for 'drop': the owner stays responsible while an alias
+-- holds a view of its storage.
+
+ship main() -> int {
+  cargo a: slice<int> = make int[2]
+  cargo b: slice<int> = a
+  drop a
+  deliver 0
+}

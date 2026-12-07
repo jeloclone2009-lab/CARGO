@@ -1,0 +1,28 @@
+-- tests/programs/arith_int.truck — int arithmetic, precedence, unary minus
+import "../../std/io.truck"
+
+ship main() -> int {
+  dispatch report("add/sub:\n")
+  dispatch print_int(7 + 3)
+  dispatch report("\n")
+  dispatch print_int(7 - 3)
+  dispatch report("\n")
+  dispatch print_int(7 * 3)
+  dispatch report("\n")
+  dispatch print_int(7 / 3)
+  dispatch report("\n")
+  dispatch print_int(7 % 3)
+  dispatch report("\n")
+  dispatch report("neg:\n")
+  dispatch print_int(0 - 42)
+  dispatch report("\n")
+  dispatch print_int(0 - (3 + 4) * 2)
+  dispatch report("\n")
+  dispatch report("parens:\n")
+  dispatch print_int((2 + 3) * (4 - 1))
+  dispatch report("\n")
+  dispatch report("big:\n")
+  dispatch print_int(4611686018427387904 + 4611686018427387903)
+  dispatch report("\n")
+  deliver 0
+}

@@ -1,0 +1,6 @@
+-- tests/errors/E021_conv_array.truck — convert does not build arrays from scalars
+ship main() -> int {
+  seal a: array<int32, 3> = [1, 2, 3]
+  seal b: array<int32, 3> = convert<array<int32, 3>>(42)
+  deliver 0
+}

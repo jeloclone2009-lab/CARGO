@@ -1,0 +1,5 @@
+-- E026: cannot find import
+import "no_such_dir/nada.truck"
+
+ship main() -> void {
+}

@@ -1,0 +1,10 @@
+import "../../../std/io.truck"
+
+-- E025: extern functions have no Logistics body to enforce exclusivity in,
+-- so their parameters cannot be 'transit_mut'.
+
+extern ship libfn(need p: transit_mut int) -> int
+
+ship main() -> int {
+  deliver 0
+}

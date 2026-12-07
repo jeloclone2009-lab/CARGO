@@ -1,0 +1,31 @@
+-- tests/programs/shortcircuit_side.truck — rhs of and/or must not evaluate
+import "../../std/io.truck"
+
+cargo oob: int = 0
+
+ship danger(need s: slice<int>, need i: int) -> bool {
+  oob = oob + 1
+  deliver s[i] > 0
+}
+
+ship main() -> int {
+  seal s: slice<int> = make int[2]
+  s[0] = 5
+  if false and dispatch danger(s, 99) {
+    dispatch report("bad\n")
+  }
+  dispatch print_int(oob)
+  dispatch report("\n")
+  if true or dispatch danger(s, 99) {
+    dispatch report("ok1\n")
+  }
+  dispatch print_int(oob)
+  dispatch report("\n")
+  if true and dispatch danger(s, 0) {
+    dispatch report("ok2\n")
+  }
+  dispatch print_int(oob)
+  dispatch report("\n")
+  drop s
+  deliver 0
+}

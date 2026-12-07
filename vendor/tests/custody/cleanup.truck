@@ -1,0 +1,35 @@
+import "../../std/io.truck"
+
+ship work(need n: int) -> int {
+  cargo xs: slice<int> = make int[4]
+  xs[0] = n
+  if n == 0 {
+    deliver xs[0]
+  }
+  if n == 1 {
+    deliver 1
+  }
+  deliver xs[0] + 1
+}
+
+ship main() -> int {
+  cargo i: int = 0
+  loop i < 3 {
+    cargo tmp: slice<int> = make int[8]
+    tmp[0] = i
+    if i == 1 {
+      i = i + 1
+      continue
+    }
+    if i == 2 {
+      abort
+    }
+    i = i + 1
+  }
+  dispatch report("work ")
+  dispatch print_int(dispatch work(0))
+  dispatch report(" ")
+  dispatch print_int(dispatch work(1))
+  dispatch report("\n")
+  deliver 0
+}

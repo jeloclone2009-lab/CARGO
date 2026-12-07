@@ -1,0 +1,37 @@
+-- tests/programs/stdlib_lists.truck — std list containers over loops/drop
+import "../../std/io.truck"
+import "../../std/list_int.truck"
+import "../../std/list_str.truck"
+
+ship main() -> int {
+  cargo l: ListInt = dispatch listint_new()
+  cargo i: int = 0
+  loop i < 20 {
+    dispatch listint_push(addr l, i * 3)
+    i = i + 1
+  }
+  dispatch print_int(l.len)
+  dispatch report("\n")
+  cargo sum: int = 0
+  i = 0
+  loop i < l.len {
+    sum = sum + l.data[i]
+    i = i + 1
+  }
+  dispatch print_int(sum)
+  dispatch report("\n")
+  dispatch listint_free(addr l)
+  cargo w: ListStr = dispatch liststr_new()
+  dispatch liststr_push(addr w, "alpha")
+  dispatch liststr_push(addr w, "beta")
+  dispatch liststr_push(addr w, "gamma")
+  i = 0
+  loop i < w.len {
+    dispatch report(w.data[i])
+    dispatch report(",")
+    i = i + 1
+  }
+  dispatch report("\n")
+  dispatch liststr_free(addr w)
+  deliver 0
+}

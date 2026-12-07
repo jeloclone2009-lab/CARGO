@@ -1,0 +1,6 @@
+-- E017: global used before its initialization
+seal a: int = b
+seal b: int = 1
+
+ship main() -> void {
+}

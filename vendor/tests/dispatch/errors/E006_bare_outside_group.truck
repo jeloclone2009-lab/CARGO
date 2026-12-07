@@ -1,0 +1,7 @@
+ship f() -> void {
+  deliver
+}
+ship main() -> void {
+  f()
+  deliver
+}

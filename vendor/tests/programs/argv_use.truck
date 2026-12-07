@@ -1,0 +1,19 @@
+-- tests/programs/argv_use.truck — main with argv, std/sys.arg
+import "../../std/io.truck"
+import "../../std/sys.truck"
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  dispatch print_int(convert int(argc))
+  dispatch report("\n")
+  cargo i: int = 0
+  loop i < convert int(argc) {
+    dispatch report(dispatch arg(argc, argv, i))
+    dispatch report("|")
+    i = i + 1
+  }
+  dispatch report("\n")
+  seal a0: str = dispatch arg(argc, argv, 0)
+  dispatch print_int(a0.len)
+  dispatch report("\n")
+  deliver convert int(dispatch str_find(a0, "/"))
+}

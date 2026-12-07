@@ -1,0 +1,7 @@
+import "../../../std/io.truck"
+ship main() -> int {
+  cargo xs: slice<int> = make int[3]
+  release xs
+  dispatch print_int(xs[0])
+  deliver 0
+}

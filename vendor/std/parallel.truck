@@ -1,0 +1,444 @@
+-- std/parallel.truck — parallel runtime (Logistics v1.8, roadmap Part IV §12)
+--
+-- Threads, atomics, synchronization, chunked parallel ranges and
+-- deterministic reductions, over POSIX threads and libatomic.
+--
+--   seal tids: ... = dispatch par_spawn("my_task", arg, addr tid)
+--   dispatch par_for_chunks("row_task", 0, n, 4096, ctx)
+--
+-- Task protocol: a task is `export ship task(need arg: ptr<byte>) -> ptr<byte>`
+-- — the plain-name export (v1.8 `export ship`) makes its address available at
+-- runtime, so par_spawn/par_for_chunks can hand it to pthread_create. If the
+-- name is not found the spawn reports it (did you mark the function
+-- 'export ship'?) instead of crashing.
+--
+-- Worker count: par_for_chunks never creates more than par_workers() threads
+-- (default: min(cores, 8)); fewer, larger chunks are used instead. This is
+-- also the thermal-aware knob — long-running jobs can lower the worker count
+-- at any time with par_set_workers.
+--
+-- Reuse note: each par_for_chunks call spawns its bounded worker set and
+-- joins it. A persistent cross-call pool needs first-class function
+-- addresses (the documented roadmap gap); chunk sizes of >= 4096 elements
+-- amortize the thread creation.
+--
+-- Atomics are seq_cst by default (order parameter, 5 = seq_cst); they map
+-- onto libatomic's size-suffixed entry points. Link with -l:libatomic.so.1
+-- (or -latomic).
+--
+-- Floating-point reductions over per-chunk partials reassociate; combine
+-- them with par_reduce_sum (strict chunk order, deterministic) or provide
+-- your own ordered combine.
+
+import "str.truck"
+import "io.truck"
+import "sys.truck"
+import "numerics/scalar.truck"
+
+extern ship pthread_create(need t: ptr<int>, need attr: ptr<byte>, need fn: ptr<byte>, need arg: ptr<byte>) -> int32
+extern ship pthread_join(need t: int, need ret: ptr<ptr<byte>>) -> int32
+extern ship dlsym(need h: ptr<byte>, need name: ptr<byte>) -> ptr<byte>
+extern ship sysconf(need name: int32) -> int
+
+-- libatomic entry points (size-suffixed; value-returning loads/exchanges)
+extern ship __atomic_load_8(need p: ptr<int>, need ord: int32) -> int
+extern ship __atomic_load_4(need p: ptr<int32>, need ord: int32) -> int32
+extern ship __atomic_store_8(need p: ptr<int>, need v: int, need ord: int32) -> void
+extern ship __atomic_store_4(need p: ptr<int32>, need v: int32, need ord: int32) -> void
+extern ship __atomic_exchange_8(need p: ptr<int>, need v: int, need ord: int32) -> int
+extern ship __atomic_exchange_4(need p: ptr<int32>, need v: int32, need ord: int32) -> int32
+extern ship __atomic_fetch_add_8(need p: ptr<int>, need v: int, need ord: int32) -> int
+extern ship __atomic_fetch_add_4(need p: ptr<int32>, need v: int32, need ord: int32) -> int32
+extern ship __atomic_fetch_sub_8(need p: ptr<int>, need v: int, need ord: int32) -> int
+extern ship __atomic_fetch_sub_4(need p: ptr<int32>, need v: int32, need ord: int32) -> int32
+
+-- POSIX synchronization (structures sized generously; see the record notes)
+extern ship pthread_mutex_init(need m: ptr<Mutex>, need attr: ptr<byte>) -> int32
+extern ship pthread_mutex_lock(need m: ptr<Mutex>) -> int32
+extern ship pthread_mutex_unlock(need m: ptr<Mutex>) -> int32
+extern ship pthread_mutex_destroy(need m: ptr<Mutex>) -> int32
+extern ship pthread_cond_init(need c: ptr<Cond>, need attr: ptr<byte>) -> int32
+extern ship pthread_cond_wait(need c: ptr<Cond>, need m: ptr<Mutex>) -> int32
+extern ship pthread_cond_signal(need c: ptr<Cond>) -> int32
+extern ship pthread_cond_broadcast(need c: ptr<Cond>) -> int32
+extern ship pthread_cond_destroy(need c: ptr<Cond>) -> int32
+extern ship pthread_rwlock_init(need r: ptr<RwLock>, need attr: ptr<byte>) -> int32
+extern ship pthread_rwlock_rdlock(need r: ptr<RwLock>) -> int32
+extern ship pthread_rwlock_wrlock(need r: ptr<RwLock>) -> int32
+extern ship pthread_rwlock_unlock(need r: ptr<RwLock>) -> int32
+extern ship pthread_rwlock_destroy(need r: ptr<RwLock>) -> int32
+extern ship pthread_barrier_init(need b: ptr<Barrier>, need attr: ptr<byte>, need count: int32) -> int32
+extern ship pthread_barrier_wait(need b: ptr<Barrier>) -> int32
+extern ship pthread_barrier_destroy(need b: ptr<Barrier>) -> int32
+
+-- glibc x86-64/aarch64 reserve more than these structures need; 64 bytes
+-- covers every one of them with room to spare.
+record Mutex {
+  b: array<byte, 64>
+}
+
+record Cond {
+  b: array<byte, 64>
+}
+
+record RwLock {
+  b: array<byte, 64>
+}
+
+record Barrier {
+  b: array<byte, 64>
+}
+
+-- One chunk of a parallel range. Tasks receive a ptr<ParRange> (as ptr<byte>)
+-- and process [start, end); chunk_id/nchunks let tasks write disjoint
+-- partial results (e.g. partials[chunk_id]) without synchronization.
+record ParRange {
+  start: int,
+  end: int,
+  chunk_id: int,
+  nchunks: int,
+  arg: ptr<byte>
+}
+
+seal PAR_SEQ_CST: int32 = 5i32
+seal SC_NPROCESSORS_ONLN: int32 = 84i32
+
+cargo par_worker_cap: int = 0
+
+-- ------------------------------------------------------------- worker count
+
+-- Host CPU count (online); falls back to 4 when sysconf cannot answer.
+ship par_cores() -> int {
+  seal n: int = dispatch sysconf(SC_NPROCESSORS_ONLN)
+  check ALL {
+    "sysconf failed": n <= 0
+    passed {
+      deliver 4
+    }
+  }
+  deliver n
+}
+
+-- Cap the worker count for every later par_for_chunks/spawn burst. n <= 0
+-- restores the automatic default min(cores, 8). Lower it in long-running
+-- jobs when sustained (thermal) performance matters more than burst speed.
+ship par_set_workers(need n: int) -> void {
+  par_worker_cap = n
+  deliver
+}
+
+-- Effective worker count for a range of size work.
+ship par_workers() -> int {
+  check ALL {
+    "cap set": par_worker_cap > 0
+    passed {
+      deliver dispatch math_min_i(par_worker_cap, dispatch par_cores())
+    }
+  }
+  deliver dispatch math_min_i(dispatch par_cores(), 8)
+}
+
+-- --------------------------------------------------------------- raw threads
+
+-- Spawn a thread running the exported task `name` with one ptr argument.
+-- Returns 0 on success, -1 when the name is not resolvable (the task must be
+-- declared `export ship`), or the pthread_create error code.
+ship par_spawn(need name: str, need arg: ptr<byte>, need tid: ptr<int>) -> int32 {
+  seal cstr: ptr<byte> = dispatch str_to_cstr(name)
+  seal fn: ptr<byte> = dispatch dlsym(nowhere, cstr)
+  drop cstr
+  check ALL {
+    "task not found": fn == nowhere
+    passed {
+      dispatch eprint("par_spawn: task '")
+      dispatch eprint(name)
+      dispatch eprint("' not found — declare it 'export ship'\n")
+      deliver -1
+    }
+  }
+  deliver dispatch pthread_create(tid, nowhere, fn, arg)
+}
+
+-- Join a thread; delivers its return value (often nowhere).
+ship par_join(need tid: int) -> ptr<byte> {
+  cargo ret: ptr<byte> = nowhere
+  dispatch pthread_join(tid, addr ret)
+  deliver ret
+}
+
+-- ------------------------------------------------------------- parallel for
+
+-- Run `task` over the integer range [start, end) in disjoint chunks on at
+-- most par_workers() threads. Each invocation receives a heap ParRange with
+-- its [start, end) slice, its chunk_id and nchunks; the optional arg pointer
+-- is passed through untouched. Tasks that fill partials[chunk_id] slots can
+-- be combined afterwards with par_reduce_* without any locking.
+-- min_chunk is the lower bound on chunk size (use 0 for the default 4096).
+-- Returns 0 when every chunk was spawned (spawn failures are reported).
+ship par_for_chunks(need task: str, need start: int, need end: int, need min_chunk: int, need arg: ptr<byte>) -> int32 {
+  check ALL {
+    "empty range": end <= start
+    passed {
+      deliver 0i32
+    }
+  }
+  seal workers: int = dispatch par_workers()
+  seal work: int = end - start
+  -- chunk size: honor min_chunk, then grow so the chunk count fits the cap
+  cargo chunk: int = dispatch math_max_i(min_chunk, 4096)
+  check ALL {
+    "chunk larger than range": chunk >= work
+    passed {
+      chunk = work
+    }
+  }
+  cargo nchunks: int = (work + chunk - 1) / chunk
+  check ALL {
+    "too many chunks": nchunks > workers
+    passed {
+      nchunks = workers
+      chunk = (work + nchunks - 1) / nchunks
+    }
+  }
+  check ALL {
+    "chunk shrank to zero": chunk <= 0
+    passed {
+      chunk = 1
+      nchunks = work
+    }
+  }
+  cargo tids: ptr<int> = convert ptr<int>(dispatch malloc(nchunks * 8))
+  check ALL {
+    "tid alloc failed": tids == nowhere
+    passed {
+      dispatch eprint("par_for_chunks: allocation failed\n")
+      deliver -2
+    }
+  }
+  seal cstr: ptr<byte> = dispatch str_to_cstr(task)
+  seal fn: ptr<byte> = dispatch dlsym(nowhere, cstr)
+  drop cstr
+  check ALL {
+    "task not found": fn == nowhere
+    passed {
+      dispatch free(convert ptr<byte>(tids))
+      dispatch eprint("par_for_chunks: task '")
+      dispatch eprint(task)
+      dispatch eprint("' not found — declare it 'export ship'\n")
+      deliver -1
+    }
+  }
+  cargo rc: int32 = 0i32
+  cargo c: int = 0
+  until c >= nchunks {
+    cargo lo: int = start + c * chunk
+    cargo hi: int = lo + chunk
+    check ALL {
+      "clamp hi": hi > end
+      passed {
+        hi = end
+      }
+    }
+    cargo job: ptr<ParRange> = make ParRange
+    job^.start = lo
+    job^.end = hi
+    job^.chunk_id = c
+    job^.nchunks = nchunks
+    job^.arg = arg
+    seal crc: int32 = dispatch pthread_create(addr tids[c], nowhere, fn, convert ptr<byte>(job))
+    check ALL {
+      "spawn failed": crc != 0i32
+      passed {
+        rc = crc
+      }
+    }
+    c = c + 1
+  }
+  c = 0
+  until c >= nchunks {
+    dispatch pthread_join(tids[c], nowhere)
+    c = c + 1
+  }
+  dispatch free(convert ptr<byte>(tids))
+  deliver rc
+}
+
+-- ---------------------------------------------------- deterministic reductions
+
+-- Ordered sum of per-chunk partials (deterministic: index order, no
+-- reassociation). For a parallel sum, have each task accumulate into
+-- partials[chunk_id] and pass them here.
+ship par_reduce_sum(need partials: slice<float>, need n: int) -> float {
+  cargo acc: float = 0.0
+  cargo i: int = 0
+  until i >= n {
+    acc = acc + partials[i]
+    i = i + 1
+  }
+  deliver acc
+}
+
+-- Ordered mean of per-chunk partials (deterministic).
+ship par_reduce_mean(need partials: slice<float>, need n: int) -> float {
+  check ALL {
+    "n == 0": n <= 0
+    passed {
+      deliver 0.0
+    }
+  }
+  deliver dispatch par_reduce_sum(partials, n) / convert float(n)
+}
+
+-- Minimum of per-chunk partials (order-independent).
+ship par_reduce_min(need partials: slice<float>, need n: int) -> float {
+  check ALL {
+    "n == 0": n <= 0
+    passed {
+      deliver 0.0
+    }
+  }
+  cargo acc: float = partials[0]
+  cargo i: int = 1
+  until i >= n {
+    acc = dispatch math_min(acc, partials[i])
+    i = i + 1
+  }
+  deliver acc
+}
+
+-- Maximum of per-chunk partials (order-independent).
+ship par_reduce_max(need partials: slice<float>, need n: int) -> float {
+  check ALL {
+    "n == 0": n <= 0
+    passed {
+      deliver 0.0
+    }
+  }
+  cargo acc: float = partials[0]
+  cargo i: int = 1
+  until i >= n {
+    acc = dispatch math_max(acc, partials[i])
+    i = i + 1
+  }
+  deliver acc
+}
+
+-- --------------------------------------------------------------- atomics
+
+-- Sequentially consistent atomic operations over 64-bit (int) and 32-bit
+-- (int32) slots. ord is the memory order (use PAR_SEQ_CST); loads return the
+-- value, RMW operations return the PREVIOUS value.
+ship par_atomic_load(need p: ptr<int>, need ord: int32) -> int {
+  deliver dispatch __atomic_load_8(p, ord)
+}
+
+ship par_atomic_load32(need p: ptr<int32>, need ord: int32) -> int32 {
+  deliver dispatch __atomic_load_4(p, ord)
+}
+
+ship par_atomic_store(need p: ptr<int>, need v: int, need ord: int32) -> void {
+  dispatch __atomic_store_8(p, v, ord)
+  deliver
+}
+
+ship par_atomic_store32(need p: ptr<int32>, need v: int32, need ord: int32) -> void {
+  dispatch __atomic_store_4(p, v, ord)
+  deliver
+}
+
+-- Atomic add/sub; deliver the previous value.
+ship par_atomic_add(need p: ptr<int>, need v: int, need ord: int32) -> int {
+  deliver dispatch __atomic_fetch_add_8(p, v, ord)
+}
+
+ship par_atomic_add32(need p: ptr<int32>, need v: int32, need ord: int32) -> int32 {
+  deliver dispatch __atomic_fetch_add_4(p, v, ord)
+}
+
+ship par_atomic_sub(need p: ptr<int>, need v: int, need ord: int32) -> int {
+  deliver dispatch __atomic_fetch_sub_8(p, v, ord)
+}
+
+ship par_atomic_sub32(need p: ptr<int32>, need v: int32, need ord: int32) -> int32 {
+  deliver dispatch __atomic_fetch_sub_4(p, v, ord)
+}
+
+-- Atomic exchange; delivers the previous value.
+ship par_atomic_exchange(need p: ptr<int>, need v: int, need ord: int32) -> int {
+  deliver dispatch __atomic_exchange_8(p, v, ord)
+}
+
+ship par_atomic_exchange32(need p: ptr<int32>, need v: int32, need ord: int32) -> int32 {
+  deliver dispatch __atomic_exchange_4(p, v, ord)
+}
+
+-- -------------------------------------------------------- synchronization
+
+ship par_mutex_init(need m: ptr<Mutex>) -> int32 {
+  deliver dispatch pthread_mutex_init(m, nowhere)
+}
+
+ship par_mutex_lock(need m: ptr<Mutex>) -> int32 {
+  deliver dispatch pthread_mutex_lock(m)
+}
+
+ship par_mutex_unlock(need m: ptr<Mutex>) -> int32 {
+  deliver dispatch pthread_mutex_unlock(m)
+}
+
+ship par_mutex_destroy(need m: ptr<Mutex>) -> int32 {
+  deliver dispatch pthread_mutex_destroy(m)
+}
+
+ship par_cond_init(need c: ptr<Cond>) -> int32 {
+  deliver dispatch pthread_cond_init(c, nowhere)
+}
+
+-- Wait on c while holding m (releases m inside, reacquires before returning).
+ship par_cond_wait(need c: ptr<Cond>, need m: ptr<Mutex>) -> int32 {
+  deliver dispatch pthread_cond_wait(c, m)
+}
+
+ship par_cond_signal(need c: ptr<Cond>) -> int32 {
+  deliver dispatch pthread_cond_signal(c)
+}
+
+ship par_cond_broadcast(need c: ptr<Cond>) -> int32 {
+  deliver dispatch pthread_cond_broadcast(c)
+}
+
+ship par_cond_destroy(need c: ptr<Cond>) -> int32 {
+  deliver dispatch pthread_cond_destroy(c)
+}
+
+ship par_rwlock_init(need r: ptr<RwLock>) -> int32 {
+  deliver dispatch pthread_rwlock_init(r, nowhere)
+}
+
+ship par_rwlock_rdlock(need r: ptr<RwLock>) -> int32 {
+  deliver dispatch pthread_rwlock_rdlock(r)
+}
+
+ship par_rwlock_wrlock(need r: ptr<RwLock>) -> int32 {
+  deliver dispatch pthread_rwlock_wrlock(r)
+}
+
+ship par_rwlock_unlock(need r: ptr<RwLock>) -> int32 {
+  deliver dispatch pthread_rwlock_unlock(r)
+}
+
+ship par_rwlock_destroy(need r: ptr<RwLock>) -> int32 {
+  deliver dispatch pthread_rwlock_destroy(r)
+}
+
+ship par_barrier_init(need b: ptr<Barrier>, need count: int32) -> int32 {
+  deliver dispatch pthread_barrier_init(b, nowhere, count)
+}
+
+ship par_barrier_wait(need b: ptr<Barrier>) -> int32 {
+  deliver dispatch pthread_barrier_wait(b)
+}
+
+ship par_barrier_destroy(need b: ptr<Barrier>) -> int32 {
+  deliver dispatch pthread_barrier_destroy(b)
+}

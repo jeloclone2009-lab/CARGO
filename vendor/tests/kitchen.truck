@@ -1,0 +1,68 @@
+-- one of everything the v1.1 type checker resolves (clean program)
+record P {
+  x: int,
+  y: int
+}
+
+cargo g: P = P { x = 1, y = 2 }
+cargo total: int = 40 + 2
+
+extern ship write(need fd: int32, need buf: ptr<byte>, need n: int) -> int
+
+ship greet(want name: str = "world") -> str {
+  deliver name
+}
+
+ship twice(need n: int) -> int {
+  deliver n * 2
+}
+
+ship main() -> void {
+  cargo p: P = P { x = dispatch twice(10), y = 3 }
+  p.y = p.x + g.x
+  g.y = p.y
+  cargo s: slice<byte> = make byte[4]
+  s[0] = 'h'
+  s[1] = 'i'
+  cargo b0: byte = s[0]
+  cargo sp: ptr<byte> = s.ptr
+  cargo ip: int = convert int(sp)
+  cargo sp2: ptr<byte> = convert ptr<byte>(ip)
+  cargo lp: ptr<int> = addr p.x
+  cargo dp: ptr<int> = addr lp^
+  dp^ = 9
+  cargo f: float = 1.5 + 2.5
+  cargo f2: float = convert float(dispatch twice(2))
+  cargo i3: int32 = 5i32
+  cargo by: byte = 'a'
+  cargo by2: byte = convert byte(66)
+  cargo eq: bool = "a" == "a"
+  cargo lt: bool = 1 < 2
+  cargo ge: bool = f >= 2.0
+  cargo bb: bool = by < 'z' and not eq or lt
+  cargo made: str = str { ptr = "x".ptr, len = 1 }
+  cargo w1: str = dispatch greet()
+  cargo w2: str = dispatch greet("truck")
+  cargo strp: ptr<byte> = made.ptr
+  cargo strlen: int = made.len
+  cargo n: int = 0
+  loop n < 3 {
+    n = n + 1
+    if n == 2 {
+      continue
+    }
+  }
+  loop {
+    n = n + 1
+    if n > 10 {
+      break
+    }
+  }
+  if eq {
+    dispatch write(1i32, "y".ptr, 1)
+  } else {
+    dispatch write(2i32, "n".ptr, 1)
+  }
+  drop s
+  deliver
+}

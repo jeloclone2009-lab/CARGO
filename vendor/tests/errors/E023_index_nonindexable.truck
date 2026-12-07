@@ -1,0 +1,5 @@
+-- E023: cannot index an int
+ship main() -> void {
+  cargo x: int = 1
+  cargo y: int = x[0]
+}

@@ -1,0 +1,35 @@
+-- tests/programs/make_zero.truck — make/calloc zeroes memory; slice of records
+import "../../std/io.truck"
+
+record Slot {
+  a: int,
+  b: byte
+}
+
+ship main() -> int {
+  seal s: slice<int> = make int[100]
+  cargo i: int = 0
+  cargo sum: int = 0
+  loop i < 100 {
+    sum = sum + s[i]
+    i = i + 1
+  }
+  dispatch print_int(sum)
+  dispatch report("\n")
+  drop s
+  seal r: slice<Slot> = make Slot[10]
+  cargo j: int = 0
+  cargo rsum: int = 0
+  loop j < 10 {
+    rsum = rsum + r[j].a + convert int(r[j].b)
+    j = j + 1
+  }
+  dispatch print_int(rsum)
+  dispatch report("\n")
+  drop r
+  seal one: ptr<Slot> = make Slot
+  dispatch print_int(one^.a)
+  dispatch report("\n")
+  drop one
+  deliver 0
+}

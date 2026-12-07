@@ -1,0 +1,8 @@
+-- argv form of main (clean program)
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  cargo n: int = convert int(argc)
+  if n > 1 {
+    deliver n
+  }
+  deliver 0
+}

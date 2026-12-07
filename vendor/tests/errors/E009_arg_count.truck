@@ -1,0 +1,8 @@
+-- E009: wrong number of arguments
+ship add(need a: int, need b: int) -> int {
+  deliver a + b
+}
+
+ship main() -> void {
+  cargo x: int = dispatch add(1)
+}

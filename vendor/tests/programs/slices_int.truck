@@ -1,0 +1,39 @@
+-- tests/programs/slices_int.truck — make int[n], bounds, drop, grow pattern
+import "../../std/io.truck"
+
+ship fill(need s: slice<int>, need n: int) -> void {
+  cargo i: int = 0
+  loop i < n {
+    s[i] = i * i
+    i = i + 1
+  }
+  deliver
+}
+
+ship main() -> int {
+  seal n: int = 8
+  seal s: slice<int> = make int[n]
+  dispatch fill(s, n)
+  cargo i: int = 0
+  cargo sum: int = 0
+  loop i < s.len {
+    sum = sum + s[i]
+    i = i + 1
+  }
+  dispatch print_int(sum)
+  dispatch report("\n")
+  s[3] = s[3] + 100
+  dispatch print_int(s[3])
+  dispatch report("\n")
+  drop s
+  seal empty: slice<int> = make int[0]
+  dispatch print_int(empty.len)
+  dispatch report("\n")
+  drop empty
+  seal one: slice<byte> = make byte[1]
+  one[0] = convert byte(65)
+  dispatch print_int(convert int(one[0]))
+  dispatch report("\n")
+  drop one
+  deliver 0
+}

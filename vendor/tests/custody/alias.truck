@@ -1,0 +1,24 @@
+-- A plain copy of an owned heap value is an alias, not a move: the owner keeps
+-- the cleanup duty, so every allocation below is freed exactly once (see
+-- test_heap.sh). Aliases may be read, indexed and delivered, but they cannot be
+-- dropped, released or transferred on their own (tests/custody/errors/alias_*).
+
+ship via_alias() -> int {
+  cargo xs: slice<int> = make int[3]
+  cargo ys: slice<int> = xs
+  ys[1] = 7
+  cargo zs: slice<int> = ys            -- alias of an alias: still owned by xs
+  deliver zs[1] + xs[0]                -- 7 + 0
+}
+
+ship by_assignment() -> int {
+  cargo ws: slice<int> = make int[2]
+  ws[0] = 4
+  cargo vs: slice<int> = make int[1]
+  vs = ws                               -- assignment moves the owner into vs
+  deliver vs[0]                         -- 4 (ws is moved and never used again)
+}
+
+ship main() -> int {
+  deliver dispatch via_alias() + dispatch by_assignment()   -- 11
+}

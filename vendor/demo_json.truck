@@ -1,0 +1,227 @@
+import "std/json.truck"
+import "std/io.truck"
+import "std/str.truck"
+
+ship main() -> int {
+  -- 1. scalars
+  seal r: JsonResult = dispatch json_try("{\"name\": \"truck\", \"port\": 8080, \"on\": true, \"ratio\": 2.5, \"tags\": [\"a\", \"b\"], \"sub\": {\"x\": 1}}")
+  check ALL {
+    "parse ok": r.ok == false
+    passed {
+      dispatch report("parse FAILED: ")
+      dispatch report(r.err)
+      seal ps: str = dispatch str_from_int(r.pos)
+      dispatch report(" at ")
+      dispatch report(ps)
+      dispatch str_drop(ps)
+      dispatch report("\n")
+      dispatch str_drop(r.err)
+      deliver 1
+    }
+  }
+  seal enc: str = dispatch json_encode(r.val)
+  dispatch report("compact: ")
+  dispatch report(enc)
+  dispatch report("\n")
+  dispatch str_drop(enc)
+
+  seal pretty: str = dispatch json_encode_pretty(r.val)
+  dispatch report("pretty:\n")
+  dispatch report(pretty)
+  dispatch report("\n")
+  dispatch str_drop(pretty)
+
+  seal nm: ptr<Json> = dispatch json_get(r.val, "name")
+  seal nmv: str = dispatch json_get_str(nm)
+  check ALL {
+    "name": nmv != "truck"
+    passed {
+      dispatch eprint("name wrong\n")
+      deliver 1
+    }
+  }
+  dispatch str_drop(nmv)
+  seal pf: ptr<Json> = dispatch json_get(r.val, "port")
+  seal pv: int = dispatch json_get_int(pf, 0 - 1)
+  check ALL {
+    "port": pv != 8080
+    passed {
+      dispatch eprint("port wrong\n")
+      deliver 1
+    }
+  }
+  seal rf: ptr<Json> = dispatch json_get(r.val, "ratio")
+  seal rv: float = dispatch json_get_num(rf, 0.0)
+  check ALL {
+    "ratio": (rv < 2.4999) or (rv > 2.5001)
+    passed {
+      dispatch eprint("ratio wrong\n")
+      deliver 1
+    }
+  }
+  seal tf: ptr<Json> = dispatch json_get(r.val, "tags")
+  seal tn: int = dispatch json_count(tf)
+  check ALL {
+    "tag count": tn != 2
+    passed {
+      dispatch eprint("tag count wrong\n")
+      deliver 1
+    }
+  }
+  seal t1: ptr<Json> = dispatch json_at(tf, 1)
+  seal t1v: str = dispatch json_get_str(t1)
+  check ALL {
+    "tag 1": t1v != "b"
+    passed {
+      dispatch eprint("tag 1 wrong\n")
+      deliver 1
+    }
+  }
+  dispatch str_drop(t1v)
+  seal missing: ptr<Json> = dispatch json_get(r.val, "nope")
+  check ALL {
+    "missing is nowhere": missing != nowhere
+    passed {
+      dispatch eprint("missing should be nowhere\n")
+      deliver 1
+    }
+  }
+  dispatch json_result_drop(r)
+
+  -- 2. escapes and unicode
+  seal r2: JsonResult = dispatch json_try("{\"s\": \"line\\n\\t\\\"q\\\" \\u0041\\u00e9\\u4e2d \\ud83d\\ude00 \\/ end\"}")
+  check ALL {
+    "parse 2": r2.ok == false
+    passed {
+      dispatch report("parse2 FAILED: ")
+      dispatch report(r2.err)
+      dispatch report("\n")
+      dispatch str_drop(r2.err)
+      deliver 1
+    }
+  }
+  seal sf: ptr<Json> = dispatch json_get(r2.val, "s")
+  seal sv: str = dispatch json_get_str(sf)
+  dispatch report("decoded: ")
+  dispatch report(sv)
+  dispatch report("\n")
+  seal expect: str = "line\n\t\"q\" Aé中 😀 / end"
+  check ALL {
+    "decoded text": sv != expect
+    passed {
+      dispatch eprint("decoded text wrong\n")
+      deliver 1
+    }
+  }
+  dispatch str_drop(sv)
+  seal enc2: str = dispatch json_encode(r2.val)
+  dispatch report("re-encoded: ")
+  dispatch report(enc2)
+  dispatch report("\n")
+  dispatch str_drop(enc2)
+  dispatch json_result_drop(r2)
+
+  -- 3. builders
+  seal doc: ptr<Json> = dispatch json_obj_new()
+  dispatch json_obj_set(doc, "host", dispatch json_new_str("example.com"))
+  dispatch json_obj_set(doc, "retries", dispatch json_new_num(3.0))
+  seal arr: ptr<Json> = dispatch json_arr_new()
+  dispatch json_arr_push(arr, dispatch json_new_num(0.1))
+  dispatch json_arr_push(arr, dispatch json_new_str("x"))
+  dispatch json_obj_set(doc, "vals", arr)
+  seal be: str = dispatch json_encode(doc)
+  dispatch report("built: ")
+  dispatch report(be)
+  dispatch report("\n")
+  dispatch str_drop(be)
+  dispatch json_free(doc)
+
+  -- 4. number formatting
+  seal n1: ptr<Json> = dispatch json_new_num(1.5)
+  seal n2: ptr<Json> = dispatch json_new_num(0.1)
+  seal n3: ptr<Json> = dispatch json_new_num(123456789012345680.0)
+  seal n4: ptr<Json> = dispatch json_new_num(0.00005)
+  seal n5: ptr<Json> = dispatch json_new_num(0.0 - 2.75)
+  seal e1: str = dispatch json_encode(n1)
+  seal e2: str = dispatch json_encode(n2)
+  seal e3: str = dispatch json_encode(n3)
+  seal e4: str = dispatch json_encode(n4)
+  seal e5: str = dispatch json_encode(n5)
+  dispatch report("nums: ")
+  dispatch report(e1)
+  dispatch report(" ")
+  dispatch report(e2)
+  dispatch report(" ")
+  dispatch report(e3)
+  dispatch report(" ")
+  dispatch report(e4)
+  dispatch report(" ")
+  dispatch report(e5)
+  dispatch report("\n")
+  dispatch str_drop(e1)
+  dispatch str_drop(e2)
+  dispatch str_drop(e3)
+  dispatch str_drop(e4)
+  dispatch str_drop(e5)
+  dispatch json_free(n1)
+  dispatch json_free(n2)
+  dispatch json_free(n3)
+  dispatch json_free(n4)
+  dispatch json_free(n5)
+
+  -- 5. errors
+  seal bad1: JsonResult = dispatch json_try("{\"a\": }")
+  check ALL {
+    "err 1": bad1.ok
+    passed {
+      dispatch eprint("bad1 should fail\n")
+      deliver 1
+    }
+  }
+  dispatch report("err1: ")
+  dispatch report(bad1.err)
+  dispatch report("\n")
+  dispatch json_result_drop(bad1)
+  seal bad2: JsonResult = dispatch json_try("[1, 2")
+  check ALL {
+    "err 2": bad2.ok
+    passed {
+      dispatch eprint("bad2 should fail\n")
+      deliver 1
+    }
+  }
+  dispatch json_result_drop(bad2)
+  seal bad3: JsonResult = dispatch json_try("01")
+  check ALL {
+    "err 3": bad3.ok
+    passed {
+      dispatch eprint("bad3 should fail\n")
+      deliver 1
+    }
+  }
+  dispatch json_result_drop(bad3)
+  seal bad4: JsonResult = dispatch json_try("\"\\u12g4\"")
+  check ALL {
+    "err 4": bad4.ok
+    passed {
+      dispatch eprint("bad4 should fail\n")
+      deliver 1
+    }
+  }
+  dispatch json_result_drop(bad4)
+  seal bad5: JsonResult = dispatch json_try("[1] tail")
+  check ALL {
+    "err 5": bad5.ok
+    passed {
+      dispatch eprint("bad5 should fail\n")
+      deliver 1
+    }
+  }
+  dispatch report("err5 pos: ")
+  dispatch print_int(bad5.pos)
+  dispatch report("\n")
+  dispatch json_result_drop(bad5)
+
+  dispatch report("smoke ok\n")
+  deliver 0
+}

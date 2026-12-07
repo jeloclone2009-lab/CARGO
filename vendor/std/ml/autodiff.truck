@@ -1,0 +1,596 @@
+-- std/ml/autodiff.truck — reverse-mode automatic differentiation
+-- (Logistics v1.8, roadmap Part VI §15)
+--
+-- A tape-based AD for float32 vectors. Every value is a slot holding a
+-- vector (len >= 1; scalars are len-1). Ops record (op, a, b, out); the
+-- backward sweep walks the tape in reverse and accumulates gradients into
+-- per-slot grad vectors. Manual differentiation stays possible: any gradient
+-- vector can be written directly, and ml_backward only fills what the tape
+-- recorded.
+--
+-- Memory model (roadmap §15.3): the tape owns all activation vectors;
+-- ml_tape_reset frees every non-parameter activation for reuse across
+-- training steps while parameters, their gradients and optimizer state
+-- survive. Explicit lifetime: ml_tape_free releases everything.
+--
+-- Slot protocol: op builders return the out slot. Parameter slots are
+-- created with ml_tape_param and filled through ml_tape_vec (the borrow is
+-- writable). The optimizer state (m/v/vel) lives in the tape, sized lazily
+-- on the first optimizer step (see optimizers.truck).
+
+import "../numerics/scalar.truck"
+import "../io.truck"
+import "../sys.truck"
+
+seal OP_CONST: int32 = 0i32
+seal OP_ADD: int32 = 1i32
+seal OP_SUB: int32 = 2i32
+seal OP_MUL: int32 = 3i32
+seal OP_DIV: int32 = 4i32
+seal OP_NEG: int32 = 5i32
+seal OP_TANH: int32 = 6i32
+seal OP_RELU: int32 = 7i32
+seal OP_EXP: int32 = 8i32
+seal OP_LOG: int32 = 9i32
+seal OP_SIG: int32 = 10i32
+seal OP_MATVEC: int32 = 11i32
+seal OP_SMCE: int32 = 12i32
+seal OP_BIASADD: int32 = 13i32
+
+record GNode {
+  op: int32,
+  a: int32,
+  b: int32,
+  out: int32,
+  r: int32,
+  c: int32
+}
+
+record Tape {
+  vals: ptr<slice<float32>>,
+  grads: ptr<slice<float32>>,
+  vlen: ptr<int>,
+  param: ptr<int>,
+  nodes: ptr<GNode>,
+  nvals: int,
+  cap: int,
+  nnodes: int,
+  ncap: int,
+  nparams: int,
+  step: int,
+  m: ptr<slice<float32>>,
+  v: ptr<slice<float32>>,
+  vel: ptr<slice<float32>>,
+  opt_ready: int
+}
+
+ship ml_tape_new(need cap_vals: int, need cap_nodes: int) -> Tape {
+  cargo t: Tape = Tape { vals = nowhere, grads = nowhere, vlen = nowhere, param = nowhere,
+                         nodes = nowhere, nvals = 0, cap = cap_vals, nnodes = 0, ncap = cap_nodes,
+                         nparams = 0, step = 0, m = nowhere, v = nowhere, vel = nowhere, opt_ready = 0 }
+  t.vals = convert ptr<slice<float32>>(dispatch malloc(cap_vals * 16))
+  t.grads = convert ptr<slice<float32>>(dispatch malloc(cap_vals * 16))
+  t.vlen = convert ptr<int>(dispatch malloc(cap_vals * 8))
+  t.param = convert ptr<int>(dispatch malloc(cap_vals * 8))
+  t.nodes = convert ptr<GNode>(dispatch malloc(cap_nodes * 24))
+  check ALL {
+    "alloc failed": t.vals == nowhere or t.grads == nowhere or t.vlen == nowhere or t.param == nowhere or t.nodes == nowhere
+    passed {
+      dispatch eprint("ml_tape_new: allocation failed\n")
+      dispatch quit(109)
+    }
+  }
+  cargo i: int = 0
+  until i >= cap_vals {
+    t.vals[i] = make float32[0]
+    t.grads[i] = make float32[0]
+    t.vlen[i] = 0
+    t.param[i] = 0
+    i = i + 1
+  }
+  deliver t
+}
+
+-- Free every vector and the tape's own arrays. The record must not be used
+-- afterwards (except ml_tape_new to rebuild it).
+ship ml_tape_free(need t: ptr<Tape>) -> void {
+  cargo i: int = 0
+  until i >= t^.cap {
+    check ALL {
+      "val alive": t^.vals[i].ptr != nowhere
+      passed {
+        drop t^.vals[i].ptr
+        drop t^.grads[i].ptr
+        t^.vals[i] = make float32[0]
+        t^.grads[i] = make float32[0]
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "opt state alive": t^.opt_ready == 1
+    passed {
+      i = 0
+      until i >= t^.cap {
+        check ALL {
+          "param slot": t^.param[i] == 1
+          passed {
+            drop t^.m[i].ptr
+            drop t^.v[i].ptr
+            drop t^.vel[i].ptr
+          }
+        }
+        i = i + 1
+      }
+      drop convert ptr<byte>(t^.m)
+      drop convert ptr<byte>(t^.v)
+      drop convert ptr<byte>(t^.vel)
+      t^.opt_ready = 0
+    }
+  }
+  dispatch free(convert ptr<byte>(t^.vals))
+  dispatch free(convert ptr<byte>(t^.grads))
+  dispatch free(convert ptr<byte>(t^.vlen))
+  dispatch free(convert ptr<byte>(t^.param))
+  dispatch free(convert ptr<byte>(t^.nodes))
+  t^.vals = nowhere
+  t^.grads = nowhere
+  t^.vlen = nowhere
+  t^.param = nowhere
+  t^.nodes = nowhere
+  t^.nvals = 0
+  t^.nnodes = 0
+  t^.nparams = 0
+  deliver
+}
+
+-- Drop every non-parameter activation and zero all gradients; parameters,
+-- their values and the optimizer state survive. Use between training steps.
+ship ml_tape_reset(need t: ptr<Tape>) -> void {
+  cargo i: int = 0
+  until i >= t^.nvals {
+    check ALL {
+      "param slot survives": t^.param[i] == 1
+      passed {
+        dispatch ml_zero_vec(t^.grads[i])
+      }
+      failed {
+        drop t^.vals[i].ptr
+        drop t^.grads[i].ptr
+        t^.vals[i] = make float32[0]
+        t^.grads[i] = make float32[0]
+        t^.vlen[i] = 0
+      }
+    }
+    i = i + 1
+  }
+  t^.nnodes = 0
+  deliver
+}
+
+ship ml_zero_vec(need g: slice<float32>) -> void {
+  cargo i: int = 0
+  until i >= g.len {
+    g[i] = 0.0
+    i = i + 1
+  }
+  deliver
+}
+
+-- Allocate a fresh activation slot (reuses freed slots after reset).
+ship ml_tape_alloc(need t: ptr<Tape>, need len: int) -> int {
+  cargo slot: int = 0 - 1
+  cargo i: int = 0
+  until i >= t^.nvals {
+    check ALL {
+      "free slot": t^.vlen[i] == 0 and t^.param[i] == 0
+      passed {
+        slot = i
+      }
+    }
+    check ALL {
+      "found": slot >= 0
+      passed {
+        abort
+      }
+    }
+    i = i + 1
+  }
+  check ALL {
+    "reuse found": slot >= 0
+    passed {
+      dispatch ml_tape_place(t, slot, len)
+      deliver slot
+    }
+  }
+  check ALL {
+    "tape full": t^.nvals >= t^.cap
+    passed {
+      dispatch eprint("ml_tape_alloc: tape value capacity exceeded\n")
+      dispatch quit(109)
+    }
+  }
+  slot = t^.nvals
+  t^.nvals = t^.nvals + 1
+  dispatch ml_tape_place(t, slot, len)
+  deliver slot
+}
+
+ship ml_tape_place(need t: ptr<Tape>, need slot: int, need len: int) -> void {
+  t^.vals[slot] = make float32[len]
+  t^.grads[slot] = make float32[len]
+  t^.vlen[slot] = len
+  deliver
+}
+
+-- Create a parameter slot (zeros; fill through ml_tape_vec). Parameters
+-- survive ml_tape_reset and are what the optimizers update.
+ship ml_tape_param(need t: ptr<Tape>, need len: int) -> int {
+  seal slot: int = dispatch ml_tape_alloc(t, len)
+  t^.param[slot] = 1
+  t^.nparams = t^.nparams + 1
+  deliver slot
+}
+
+-- Writable borrow of a slot's value vector (fill parameters through it).
+ship ml_tape_vec(need t: ptr<Tape>, need slot: int) -> slice<float32> {
+  deliver t^.vals[slot]
+}
+
+-- Read one element.
+ship ml_tape_val(need t: ptr<Tape>, need slot: int, need i: int) -> float32 {
+  deliver t^.vals[slot][i]
+}
+
+-- Slot length (0 for a free slot).
+ship ml_tape_len(need t: ptr<Tape>, need slot: int) -> int {
+  deliver t^.vlen[slot]
+}
+
+-- Read a scalar slot's value (slot must hold one element).
+ship ml_tape_scalar(need t: ptr<Tape>, need slot: int) -> float32 {
+  deliver t^.vals[slot][0]
+}
+
+-- Push a node; returns the out slot.
+ship ml_tape_node(need t: ptr<Tape>, need op: int32, need a: int32, need b: int32, need out: int32, need r: int32, need c: int32) -> int {
+  check ALL {
+    "tape nodes full": t^.nnodes >= t^.ncap
+    passed {
+      dispatch eprint("ml_tape_node: tape node capacity exceeded\n")
+      dispatch quit(109)
+    }
+  }
+  seal n: ptr<GNode> = addr t^.nodes[t^.nnodes]
+  n^.op = op
+  n^.a = a
+  n^.b = b
+  n^.out = out
+  n^.r = r
+  n^.c = c
+  t^.nnodes = t^.nnodes + 1
+  deliver convert int(out)
+}
+
+-- ------------------------------------------------------------ forward ops
+
+ship ml_t_add(need t: ptr<Tape>, need a: int, need b: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = t^.vals[a][i] + t^.vals[b][i]
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_ADD, convert int32(a), convert int32(b), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_sub(need t: ptr<Tape>, need a: int, need b: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = t^.vals[a][i] - t^.vals[b][i]
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_SUB, convert int32(a), convert int32(b), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_mul(need t: ptr<Tape>, need a: int, need b: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = t^.vals[a][i] * t^.vals[b][i]
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_MUL, convert int32(a), convert int32(b), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_neg(need t: ptr<Tape>, need a: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = 0.0 - t^.vals[a][i]
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_NEG, convert int32(a), convert int32(a), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_tanh(need t: ptr<Tape>, need a: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = dispatch math_tanhf(t^.vals[a][i])
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_TANH, convert int32(a), convert int32(a), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_relu(need t: ptr<Tape>, need a: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    check ALL {
+      "positive": t^.vals[a][i] > 0.0
+      passed {
+        t^.vals[out][i] = t^.vals[a][i]
+      }
+      failed {
+        t^.vals[out][i] = 0.0
+      }
+    }
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_RELU, convert int32(a), convert int32(a), convert int32(out), 0i32, 0i32)
+}
+
+ship ml_t_sig(need t: ptr<Tape>, need a: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[a])
+  cargo i: int = 0
+  until i >= t^.vlen[a] {
+    t^.vals[out][i] = 1.0 / (1.0 + dispatch math_expf(0.0 - t^.vals[a][i]))
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_SIG, convert int32(a), convert int32(a), convert int32(out), 0i32, 0i32)
+}
+
+-- y = W * x + nothing: W is rows x cols row-major, x has cols elements.
+ship ml_t_matvec(need t: ptr<Tape>, need w: int, need x: int, need rows: int, need cols: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, rows)
+  cargo i: int = 0
+  until i >= rows {
+    cargo acc: float32 = 0.0
+    cargo k: int = 0
+    until k >= cols {
+      acc = acc + t^.vals[w][i * cols + k] * t^.vals[x][k]
+      k = k + 1
+    }
+    t^.vals[out][i] = acc
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_MATVEC, convert int32(w), convert int32(x), convert int32(out), convert int32(rows), convert int32(cols))
+}
+
+-- y = x + b (bias broadcast-added elementwise).
+ship ml_t_biasadd(need t: ptr<Tape>, need x: int, need b: int) -> int {
+  seal out: int = dispatch ml_tape_alloc(t, t^.vlen[x])
+  cargo i: int = 0
+  until i >= t^.vlen[x] {
+    t^.vals[out][i] = t^.vals[x][i] + t^.vals[b][i]
+    i = i + 1
+  }
+  deliver dispatch ml_tape_node(t, OP_BIASADD, convert int32(x), convert int32(b), convert int32(out), 0i32, 0i32)
+}
+
+-- Softmax cross-entropy for ONE row of logits; label holds the target class
+-- as its single element. Delivers the scalar loss slot. Pair with the
+-- gradient (softmax - onehot) computed in the backward sweep — stable
+-- log-sum-exp, no overflow.
+ship ml_t_smce(need t: ptr<Tape>, need logits: int, need label: int) -> int {
+  seal n: int = t^.vlen[logits]
+  seal out: int = dispatch ml_tape_alloc(t, 1)
+  cargo mx: float32 = t^.vals[logits][0]
+  cargo i: int = 1
+  until i >= n {
+    mx = dispatch math_maxf(mx, t^.vals[logits][i])
+    i = i + 1
+  }
+  cargo total: float32 = 0.0
+  i = 0
+  until i >= n {
+    total = total + dispatch math_expf(t^.vals[logits][i] - mx)
+    i = i + 1
+  }
+  seal lab: int = convert int(t^.vals[label][0])
+  t^.vals[out][0] = 0.0 - (t^.vals[logits][lab] - mx - dispatch math_logf(total))
+  deliver dispatch ml_tape_node(t, OP_SMCE, convert int32(logits), convert int32(label), convert int32(out), convert int32(n), 0i32)
+}
+
+-- Accumulate the scalar seed into a slot's gradient.
+ship ml_t_seed(need t: ptr<Tape>, need slot: int, need v: float32) -> void {
+  cargo i: int = 0
+  until i >= t^.vlen[slot] {
+    t^.grads[slot][i] = t^.grads[slot][i] + v
+    i = i + 1
+  }
+  deliver
+}
+
+-- ------------------------------------------------------------- backward
+
+-- Reverse sweep over the tape: accumulates gradients into every slot's grad
+-- vector. The loss slot is seeded with the given scalar (1.0 for a plain
+-- loss). Gradients accumulate across calls — zero them with ml_tape_reset
+-- or ml_t_zero_grads between steps.
+ship ml_backward(need t: ptr<Tape>, need loss: int, need seed: float32) -> void {
+  dispatch ml_t_seed(t, loss, seed)
+  cargo i: int = t^.nnodes - 1
+  until i < 0 {
+    seal n: ptr<GNode> = addr t^.nodes[i]
+    seal na: int = convert int(n^.a)
+    seal nb: int = convert int(n^.b)
+    seal no: int = convert int(n^.out)
+    seal go: slice<float32> = t^.grads[no]
+    check ALL {
+      "OP_ADD": n^.op == OP_ADD
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          t^.grads[na][k] = t^.grads[na][k] + go[k]
+          t^.grads[nb][k] = t^.grads[nb][k] + go[k]
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_SUB": n^.op == OP_SUB
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          t^.grads[na][k] = t^.grads[na][k] + go[k]
+          t^.grads[nb][k] = t^.grads[nb][k] - go[k]
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_MUL": n^.op == OP_MUL
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          t^.grads[na][k] = t^.grads[na][k] + go[k] * t^.vals[nb][k]
+          t^.grads[nb][k] = t^.grads[nb][k] + go[k] * t^.vals[na][k]
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_NEG": n^.op == OP_NEG
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          t^.grads[na][k] = t^.grads[na][k] - go[k]
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_TANH": n^.op == OP_TANH
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          seal y: float32 = t^.vals[no][k]
+          t^.grads[na][k] = t^.grads[na][k] + go[k] * (1.0 - y * y)
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_RELU": n^.op == OP_RELU
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          check ALL {
+            "active": t^.vals[na][k] > 0.0
+            passed {
+              t^.grads[na][k] = t^.grads[na][k] + go[k]
+            }
+          }
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_SIG": n^.op == OP_SIG
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          seal y: float32 = t^.vals[no][k]
+          t^.grads[na][k] = t^.grads[na][k] + go[k] * y * (1.0 - y)
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_MATVEC": n^.op == OP_MATVEC
+      passed {
+        seal rows: int = convert int(n^.r)
+        seal cols: int = convert int(n^.c)
+        cargo ii: int = 0
+        until ii >= rows {
+          cargo k: int = 0
+          until k >= cols {
+            t^.grads[na][ii * cols + k] = t^.grads[na][ii * cols + k] + go[ii] * t^.vals[nb][k]
+            t^.grads[nb][k] = t^.grads[nb][k] + t^.vals[na][ii * cols + k] * go[ii]
+            k = k + 1
+          }
+          ii = ii + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_BIASADD": n^.op == OP_BIASADD
+      passed {
+        cargo k: int = 0
+        until k >= go.len {
+          t^.grads[na][k] = t^.grads[na][k] + go[k]
+          t^.grads[nb][k] = t^.grads[nb][k] + go[k]
+          k = k + 1
+        }
+      }
+    }
+    check ALL {
+      "OP_SMCE": n^.op == OP_SMCE
+      passed {
+        seal ncls: int = convert int(n^.r)
+        -- stable softmax of the logits, then (p - onehot(label)) * g
+        cargo mx: float32 = t^.vals[na][0]
+        cargo k: int = 1
+        until k >= ncls {
+          mx = dispatch math_maxf(mx, t^.vals[na][k])
+          k = k + 1
+        }
+        cargo total: float32 = 0.0
+        k = 0
+        until k >= ncls {
+          total = total + dispatch math_expf(t^.vals[na][k] - mx)
+          k = k + 1
+        }
+        seal lab: int = convert int(t^.vals[nb][0])
+        k = 0
+        until k >= ncls {
+          seal p: float32 = dispatch math_expf(t^.vals[na][k] - mx) / total
+          cargo onehot: float32 = 0.0
+          check ALL {
+            "is label": k == lab
+            passed {
+              onehot = 1.0
+            }
+          }
+          t^.grads[na][k] = t^.grads[na][k] + go[0] * (p - onehot)
+          k = k + 1
+        }
+      }
+    }
+    i = i - 1
+  }
+  deliver
+}
+
+-- Zero every gradient (parameters included).
+ship ml_t_zero_grads(need t: ptr<Tape>) -> void {
+  cargo i: int = 0
+  until i >= t^.nvals {
+    dispatch ml_zero_vec(t^.grads[i])
+    i = i + 1
+  }
+  deliver
+}
+
+-- Total parameters tracked by the tape (for memory budgeting).
+ship ml_tape_nparams(need t: ptr<Tape>) -> int {
+  deliver t^.nparams
+}
+
+-- Read one element of a slot's gradient vector.
+ship ml_tape_grad(need t: ptr<Tape>, need slot: int, need i: int) -> float32 {
+  deliver t^.grads[slot][i]
+}

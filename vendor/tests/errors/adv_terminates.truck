@@ -1,0 +1,10 @@
+-- only one branch delivers
+ship f(need n: int) -> int {
+  if n > 0 {
+    deliver 1
+  }
+}
+
+ship main() -> void {
+  dispatch f(1)
+}

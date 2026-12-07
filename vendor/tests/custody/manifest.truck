@@ -1,0 +1,19 @@
+import "../../std/io.truck"
+
+ship main() -> int {
+  manifest delivery {
+    cargo product: int = 100
+    cargo quantity: int = 50
+    cargo destination: str = "Davao"
+  }
+  dispatch report("manifest ")
+  dispatch print_int(delivery.product + delivery.quantity)
+  dispatch report(" ")
+  dispatch report(delivery.destination)
+  dispatch report("\n")
+  cargo copy: delivery = transfer delivery
+  dispatch report("copy ")
+  dispatch print_int(copy.product)
+  dispatch report("\n")
+  deliver 0
+}

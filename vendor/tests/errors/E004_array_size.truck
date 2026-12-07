@@ -1,0 +1,5 @@
+-- tests/errors/E004_array_size.truck — array literal size must match the type
+ship main() -> int {
+  seal a: array<int32, 3> = [1, 2, 3, 4]
+  deliver 0
+}

@@ -1,0 +1,4 @@
+-- E004: 'void' is only valid as a function return type
+ship main() -> void {
+  cargo v: void = nothing
+}
