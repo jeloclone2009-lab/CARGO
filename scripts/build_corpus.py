@@ -138,7 +138,7 @@ def text_mirror_url(book: dict[str, Any]) -> str | None:
         return None
 
     # Preserve the official catalog's file path but use PG's high-speed mirror.
-    return urllib.parse.urlunsplit(("https", "gutenberg.pglaf.org", parsed.path, parsed.query, ""))
+    return source_url
 
 
 def raw_book_files() -> list[Path]:
