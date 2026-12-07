@@ -1,5 +1,0 @@
--- E025: extern parameter type not allowed
-extern ship puts2(need s: str) -> void
-
-ship main() -> void {
-}

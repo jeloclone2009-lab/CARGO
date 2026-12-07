@@ -1,7 +1,0 @@
--- several errors in a row: the failed binding is still declared (recovery),
--- so the next statements produce different (fewer) cascades
-ship main() -> void {
-  cargo a: int = "x"
-  cargo b: int = a.len
-  cargo c: str = b
-}

@@ -1,8 +1,0 @@
--- E019: duplicate field in a record
-record P {
-  x: int,
-  x: int
-}
-
-ship main() -> void {
-}

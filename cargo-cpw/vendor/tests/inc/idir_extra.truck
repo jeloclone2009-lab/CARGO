@@ -1,4 +1,0 @@
--- found via -I inc from tests/dep_idir.truck
-ship idhello() -> void {
-  dispatch report("hello\n")
-}

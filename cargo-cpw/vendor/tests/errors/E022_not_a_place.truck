@@ -1,4 +1,0 @@
--- E022: taking the address of a non-place
-ship main() -> void {
-  cargo p: ptr<int> = addr (1 + 2)
-}

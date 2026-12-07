@@ -1,7 +1,0 @@
--- E028: assignment moves an owned cargo local; the source is invalid afterwards
-ship main() -> int {
-  cargo ws: slice<int> = make int[2]
-  cargo vs: slice<int> = make int[1]
-  vs = ws
-  deliver ws[0]
-}

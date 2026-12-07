@@ -1,6 +1,0 @@
-ship main() -> int {
-  cargo xs: slice<int> = make int[3]
-  release xs
-  release xs
-  deliver 0
-}

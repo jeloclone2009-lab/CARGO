@@ -1,9 +1,0 @@
--- E008: record has no such field
-record P {
-  x: int
-}
-
-ship main() -> void {
-  cargo p: P = P { x = 1 }
-  cargo n: int = p.y
-}

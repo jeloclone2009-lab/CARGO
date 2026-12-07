@@ -1,8 +1,0 @@
--- E014: initializer names a field the record does not have
-record P {
-  x: int
-}
-
-ship main() -> void {
-  cargo p: P = P { x = 1, z = 2 }
-}

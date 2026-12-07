@@ -1,4 +1,0 @@
--- E004: 'nowhere' needs a pointer type from its context
-ship main() -> void {
-  cargo x: int = nowhere
-}

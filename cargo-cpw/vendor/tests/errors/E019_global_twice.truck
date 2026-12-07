@@ -1,6 +1,0 @@
--- E019: global declared twice
-cargo g: int = 1
-cargo g: int = 2
-
-ship main() -> void {
-}

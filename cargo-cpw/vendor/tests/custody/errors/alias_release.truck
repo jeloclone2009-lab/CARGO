@@ -1,6 +1,0 @@
--- E033: a plain copy is an alias; release the owner or use 'transfer'
-ship main() -> void {
-  cargo xs: slice<int> = make int[2]
-  cargo ys: slice<int> = xs
-  release ys
-}

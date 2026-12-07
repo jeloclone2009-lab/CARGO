@@ -1,8 +1,0 @@
--- E010: bare 'deliver' in a function returning a value
-ship f() -> int {
-  deliver
-}
-
-ship main() -> void {
-  dispatch f()
-}

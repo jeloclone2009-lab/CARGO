@@ -1,4 +1,0 @@
--- E016: 'nothing' in arithmetic
-ship main() -> void {
-  cargo x: int = 1 + nothing
-}

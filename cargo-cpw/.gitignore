@@ -1,8 +1,0 @@
-build/
-*.o
-*.ll
-
-# Large generated training data (downloaded/cached by the training workflow)
-data/raw/
-data/corpus_big.txt
-data/gutenberg_manifest.csv

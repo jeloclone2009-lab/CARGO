@@ -1,6 +1,0 @@
--- dep_idir: found through the extra -I directory, not next to this file
-import "idir_extra.truck"
-
-ship main() -> void {
-  dispatch report("ok\n")
-}

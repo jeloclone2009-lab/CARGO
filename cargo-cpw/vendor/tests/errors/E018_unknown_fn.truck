@@ -1,4 +1,0 @@
--- E018: unknown function
-ship main() -> void {
-  dispatch nosuch(1)
-}

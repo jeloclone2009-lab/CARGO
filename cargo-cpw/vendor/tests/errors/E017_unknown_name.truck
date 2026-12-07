@@ -1,4 +1,0 @@
--- E017: unknown name
-ship main() -> void {
-  cargo x: int = y
-}

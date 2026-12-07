@@ -1,9 +1,0 @@
--- argument counts with want parameters
-ship f(need a: int, want b: int = 1, want c: int = 2) -> int {
-  deliver a + b + c
-}
-
-ship main() -> void {
-  cargo x: int = dispatch f()
-  cargo y: int = dispatch f(1, 2, 3, 4)
-}

@@ -1,4 +1,0 @@
--- E004: expected int, found str
-ship main() -> void {
-  cargo x: int = "hi"
-}

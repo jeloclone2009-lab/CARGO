@@ -1,4 +1,0 @@
-ship main() -> int {
-  skip
-  deliver 0
-}

@@ -1,5 +1,0 @@
--- E023: index must be int
-ship main() -> void {
-  cargo s: slice<int> = make int[2]
-  cargo y: int = s["a"]
-}

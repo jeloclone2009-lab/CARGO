@@ -1,4 +1,0 @@
--- E011: 'break' outside of a loop
-ship main() -> void {
-  break
-}

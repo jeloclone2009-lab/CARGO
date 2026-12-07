@@ -1,5 +1,0 @@
--- E023: '^' needs a ptr
-ship main() -> void {
-  cargo x: int = 1
-  cargo y: int = ^x
-}

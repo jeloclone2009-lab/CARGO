@@ -1,5 +1,0 @@
--- E024: 'drop' needs a ptr or slice
-ship main() -> void {
-  cargo x: int = 1
-  drop x
-}

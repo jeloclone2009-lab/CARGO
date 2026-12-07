@@ -1,4 +1,0 @@
--- E021: impossible convert
-ship main() -> void {
-  cargo x: str = convert str(1)
-}

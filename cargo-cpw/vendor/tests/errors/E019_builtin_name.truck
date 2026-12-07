@@ -1,7 +1,0 @@
--- E019: built-in type name used as a record name
-record str {
-  x: int
-}
-
-ship main() -> void {
-}

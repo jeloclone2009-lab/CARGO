@@ -1,6 +1,0 @@
--- E030: only the owner can transfer a resource
-ship main() -> void {
-  cargo xs: slice<int> = make int[2]
-  cargo ys: slice<int> = xs
-  cargo zs: slice<int> = transfer ys
-}

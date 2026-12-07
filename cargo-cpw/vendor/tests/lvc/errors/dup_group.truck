@@ -1,7 +1,0 @@
-ship main() -> int {
-  check ALL {
-    group g ALL { "a": true }
-    group g ALL { "b": true }
-  }
-  deliver 0
-}

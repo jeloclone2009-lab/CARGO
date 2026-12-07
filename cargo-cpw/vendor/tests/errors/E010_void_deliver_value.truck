@@ -1,4 +1,0 @@
--- E010: void function cannot deliver a value
-ship main() -> void {
-  deliver 1
-}

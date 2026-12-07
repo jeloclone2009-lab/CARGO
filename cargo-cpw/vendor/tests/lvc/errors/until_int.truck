@@ -1,6 +1,0 @@
-ship main() -> int {
-  cargo x: int = 1
-  until x {
-  }
-  deliver 0
-}

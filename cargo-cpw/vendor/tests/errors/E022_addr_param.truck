@@ -1,9 +1,0 @@
--- E022: cannot take the address of a parameter
-ship f(need x: int) -> int {
-  cargo p: ptr<int> = addr x
-  deliver 0
-}
-
-ship main() -> void {
-  dispatch f(1)
-}

@@ -1,8 +1,0 @@
--- want defaults checked with only globals visible
-ship f(want n: int = nothere) -> int {
-  deliver n
-}
-
-ship main() -> void {
-  dispatch f()
-}

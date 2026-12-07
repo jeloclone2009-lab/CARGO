@@ -1,7 +1,0 @@
-import "../../../std/io.truck"
-ship main() -> int {
-  cargo xs: slice<int> = make int[3]
-  cargo ys: slice<int> = transfer xs
-  dispatch print_int(xs[0])
-  deliver 0
-}

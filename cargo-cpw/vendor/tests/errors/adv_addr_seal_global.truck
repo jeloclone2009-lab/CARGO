@@ -1,6 +1,0 @@
--- immutable globals: no reassign, no addr
-seal g: int = 1
-
-ship main() -> void {
-  g = 2
-}

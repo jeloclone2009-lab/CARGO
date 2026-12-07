@@ -1,7 +1,0 @@
--- E004: record contains itself by value (direct)
-record S {
-  me: S
-}
-
-ship main() -> void {
-}

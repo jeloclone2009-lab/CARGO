@@ -1,5 +1,0 @@
-ship main() -> int {
-  check ALL {
-  }
-  deliver 0
-}
