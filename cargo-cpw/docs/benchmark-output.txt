@@ -1,0 +1,21 @@
+== CARGO benchmark ==
+parameters            1000005
+CPW model size        24000120 bytes
+fp32 model size       4000020 bytes
+training memory (est)  18383952 bytes
+inference memory (est) 4001812 bytes
+cpw dot mode 0        109665 k elem/s  (-601.98)
+cpw dot mode 1        111002 k elem/s  (-602.01)
+cpw dot mode 2        112993 k elem/s  (-602.01)
+cpw dot mode 3        105703 k elem/s  (-602.01)
+float32 dot            1820444 k elem/s  (-602.01)
+CPW mode error (max relative over weights):
+  mode 0  max 0.00012189  mean 0.00004398
+  mode 1  max 0.00000000  mean 0.00000000
+  mode 2  max 0.00000000  mean 0.00000000
+  mode 3  max 0.00000000  mean 0.00000000
+inference              2808 tok/s  356 us/token
+training               380 tok/s  2628 us/token
+memory exact scan      356 us/token
+memory bounded window  358 us/token
+refinement cycles      1 (last inference token)

@@ -1,0 +1,27 @@
+import "../../std/io.truck"
+
+-- Individual manifest fields may be transferred out (v1.5): the field's
+-- resource moves to the new binding, the manifest keeps and still owns the
+-- rest, and the moved field itself becomes unusable in the manifest
+-- (errors/moved_field_use, errors/moved_field_assign,
+-- errors/transferred_field_twice).
+
+ship main() -> int {
+  manifest m {
+    cargo tag: int = 7
+    cargo data: slice<int> = make int[3]
+  }
+  m.data[0] = 5
+  cargo taken: slice<int> = transfer m.data
+  dispatch report("taken ")
+  dispatch print_int(taken[0])            -- 5: the resource moved, not copied
+  dispatch report("\n")
+
+  dispatch report("tag ")
+  dispatch print_int(m.tag)               -- 7: the other fields stay with m
+  dispatch report("\n")
+
+  release m                               -- disposes what m still owns
+  dispatch report("released\n")
+  deliver 0
+}

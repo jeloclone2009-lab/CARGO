@@ -1,0 +1,13 @@
+-- dep_root: imports the same files twice (dedup by canonical path) and in
+-- dependency order; also exercises the extra import dir -I tests
+import "../std/io.truck"
+import "dep_a.truck"
+import "./dep_a.truck"
+import "dep_b.truck"
+
+cargo base: int = 100
+
+ship main() -> void {
+  cargo n: int = dispatch atimes2(base) + dispatch qbump(Q { v = 1 })
+  dispatch print_int(n)
+}

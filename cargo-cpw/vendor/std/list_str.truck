@@ -1,0 +1,50 @@
+-- std/list_str.truck — growable list of str (monomorphic; no generics yet)
+record ListStr {
+  data: slice<str>,
+  len: int
+}
+
+ship liststr_new() -> ListStr {
+  deliver ListStr { data = make str[0], len = 0 }
+}
+
+ship liststr_push(need l: ptr<ListStr>, need v: str) -> void {
+  check ALL {
+    "l^.len == l^.data.len": l^.len == l^.data.len
+    passed {
+      cargo newcap: int = l^.data.len * 2
+      check ALL {
+        "newcap < 8": newcap < 8
+        passed {
+          newcap = 8
+        }
+      }
+      seal nd: slice<str> = make str[newcap]
+      cargo i: int = 0
+      until i >= l^.len {
+        nd[i] = l^.data[i]
+        i = i + 1
+      }
+      drop l^.data
+      l^.data = nd
+    }
+  }
+  l^.data[l^.len] = v
+  l^.len = l^.len + 1
+  deliver
+}
+
+ship liststr_get(need l: ptr<ListStr>, need i: int) -> str {
+  deliver l^.data[i]
+}
+
+ship liststr_set(need l: ptr<ListStr>, need i: int, need v: str) -> void {
+  l^.data[i] = v
+  deliver
+}
+
+ship liststr_free(need l: ptr<ListStr>) -> void {
+  drop l^.data
+  l^.len = 0
+  deliver
+}

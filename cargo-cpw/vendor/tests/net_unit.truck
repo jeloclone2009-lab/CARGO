@@ -1,0 +1,151 @@
+-- tests/net_unit.truck — heap-balanced exercise of std/net + std/http + std/html
+-- Run by test_net.sh with a local fixture server; also under the heapcheck
+-- preload (everything the program allocates is released before exit).
+import "std/net.truck"
+import "std/sys.truck"
+import "std/http.truck"
+import "std/html.truck"
+import "std/io.truck"
+import "std/str.truck"
+
+seal FAILS: int = 0
+
+ship ok_int(need what: str, need got: int, need wnt: int, need acc: ptr<int>) -> void {
+  check ALL {
+    "mismatch": got != wnt
+    passed {
+      dispatch eprint("FAIL ")
+      dispatch eprint(what)
+      dispatch eprint(": got ")
+      dispatch eprint(dispatch str_from_int(got))
+      dispatch eprint("\n")
+      acc[0] = acc[0] + 1
+    }
+  }
+  deliver
+}
+
+ship ok_str(need what: str, need got: str, need wnt: str, need acc: ptr<int>) -> void {
+  check ALL {
+    "mismatch": got != wnt
+    passed {
+      dispatch eprint("FAIL ")
+      dispatch eprint(what)
+      dispatch eprint(" got [")
+      dispatch eprint(got)
+      dispatch eprint("]\n")
+      acc[0] = acc[0] + 1
+    }
+  }
+  deliver
+}
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  cargo fails: int = 0
+
+  -- url parsing
+  seal u: Url = dispatch http_parse_url("http://host.example:8080/a/b?q=1#frag")
+  dispatch ok_str("url scheme", u.scheme, "http", addr fails)
+  dispatch ok_str("url host", u.host, "host.example", addr fails)
+  dispatch ok_int("url port", u.port, 8080, addr fails)
+  dispatch ok_str("url path", u.path, "/a/b?q=1", addr fails)
+  seal u2: Url = dispatch http_parse_url("https://secure.example")
+  dispatch ok_int("default https port", u2.port, 443, addr fails)
+  dispatch ok_str("default path", u2.path, "/", addr fails)
+  dispatch http_url_drop(u)
+  dispatch http_url_drop(u2)
+
+  -- resp_header on a synthetic response
+  seal r0: HttpResp = HttpResp { status = 200, status_text = dispatch net_str_clone("OK"), headers = dispatch net_str_clone("Date: today\r\nContent-Type: text/plain\r\nX-Empty:\r\n"), body = str { ptr = nowhere, len = 0 }, via = dispatch net_str_clone("test") }
+  seal ct: str = dispatch resp_header(r0, "CONTENT-type")
+  dispatch ok_str("resp_header ci", ct, "text/plain", addr fails)
+  dispatch str_drop(ct)
+  seal missing: str = dispatch resp_header(r0, "nope")
+  dispatch ok_int("resp_header missing", missing.len, 0, addr fails)
+  dispatch str_drop(missing)
+  dispatch net_resp_drop(r0)
+
+  -- html parsing
+  seal root: ptr<HtmlNode> = dispatch html_parse("<ul id=list><li class=\"item on\">first</li><li>second</li><a href=\"/rel\">rel</a></ul>")
+  dispatch ok_int("li count", dispatch html_count(root, "li"), 2, addr fails)
+  seal ul: ptr<HtmlNode> = dispatch html_by_id(root, "list")
+  check ALL {
+    "ul missing": ul == nowhere
+    passed {
+      dispatch ok_str("ul found", "no", "yes", addr fails)
+    }
+  }
+  check ALL {
+    "ul found": ul != nowhere
+    passed {
+      dispatch ok_int("ul kids", ul^.nkids, 3, addr fails)
+      dispatch ok_str("li class", dispatch html_attr(ul^.kids[0], "class"), "item on", addr fails)
+      check ALL {
+        "class word": dispatch html_has_class(ul^.kids[0], "on") == false
+        passed {
+          dispatch ok_str("has_class", "no", "yes", addr fails)
+        }
+      }
+    }
+  }
+  cargo links: ListStr = dispatch html_links(root, "http://base.example/dir/")
+  dispatch ok_int("links", links.len, 1, addr fails)
+  check ALL {
+    "links present": links.len > 0
+    passed {
+      seal l0: str = dispatch liststr_get(addr links, 0)
+      dispatch ok_str("link resolved", l0, "http://base.example/rel", addr fails)
+    }
+  }
+  cargo i: int = 0
+  until i >= links.len {
+    dispatch str_drop(dispatch liststr_get(addr links, i))
+    i = i + 1
+  }
+  dispatch liststr_free(addr links)
+  dispatch html_free(root)
+
+  -- http against the local fixture server (base url passed as argv[1])
+  seal base: str = dispatch arg(argc, argv, 1)
+  seal get_url: str = dispatch str_concat(base, "/hello")
+  seal r1: HttpResp = dispatch http_get(get_url)
+  dispatch str_drop(get_url)
+  dispatch ok_int("GET status", r1.status, 200, addr fails)
+  dispatch ok_str("GET body", r1.body, "hello logistics", addr fails)
+  seal ct1: str = dispatch resp_header(r1, "content-type")
+  dispatch ok_str("GET content type", ct1, "text/plain", addr fails)
+  dispatch str_drop(ct1)
+  dispatch net_resp_drop(r1)
+
+  seal post_url: str = dispatch str_concat(base, "/echo")
+  seal r2: HttpResp = dispatch http_post(post_url, "text/plain", "cargo=pallets&count=7")
+  dispatch str_drop(post_url)
+  dispatch ok_int("POST status", r2.status, 200, addr fails)
+  dispatch ok_str("POST echo", r2.body, "cargo=pallets&count=7", addr fails)
+  dispatch net_resp_drop(r2)
+
+  seal redir_url: str = dispatch str_concat(base, "/redirect")
+  seal r3: HttpResp = dispatch http_get(redir_url)
+  dispatch str_drop(redir_url)
+  dispatch ok_int("redirect status", r3.status, 200, addr fails)
+  dispatch ok_str("redirect body", r3.body, "after redirect", addr fails)
+  dispatch net_resp_drop(r3)
+
+  seal chunk_url: str = dispatch str_concat(base, "/chunked")
+  seal r4: HttpResp = dispatch http_get(chunk_url)
+  dispatch str_drop(chunk_url)
+  dispatch ok_int("chunked status", r4.status, 200, addr fails)
+  dispatch ok_str("chunked body", r4.body, "chunk one and chunk two", addr fails)
+  dispatch net_resp_drop(r4)
+
+  dispatch report("net_unit fails=")
+  dispatch print_int(fails)
+  dispatch report("\n")
+  check ALL {
+    "had failures": fails > 0
+    passed {
+      deliver 1
+    }
+  }
+  deliver 0
+}

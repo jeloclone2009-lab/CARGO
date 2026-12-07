@@ -1,0 +1,8 @@
+-- dep_b: record + function used across files
+record Q {
+  v: int
+}
+
+ship qbump(need q: Q) -> int {
+  deliver q.v + 1
+}

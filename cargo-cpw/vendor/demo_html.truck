@@ -1,0 +1,76 @@
+-- demo_html.truck — fetch a page and run BeautifulSoup-style queries
+--
+-- Combines std/web (requests-like fetch) with std/html (the parser):
+-- prints the <title>, counts elements and lists the first links.
+-- Run: ./demo_html [url]
+import "std/web.truck"
+import "std/html.truck"
+import "std/io.truck"
+import "std/str.truck"
+import "std/sys.truck"
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  cargo url: str = "http://example.com/"
+  seal a1: str = dispatch arg(argc, argv, 1)
+  check ALL {
+    "custom url": a1.len > 0
+    passed {
+      url = a1
+    }
+  }
+
+  seal r: HttpResp = dispatch web_get(url)
+  check ALL {
+    "fetch failed": r.status != 200
+    passed {
+      dispatch eprint("fetch failed: status ")
+      dispatch eprint(dispatch str_from_int(r.status))
+      dispatch eprint("\n")
+      deliver 1
+    }
+  }
+  dispatch report("fetched ")
+  dispatch print_int(r.body.len)
+  dispatch report(" bytes from ")
+  dispatch report(url)
+  dispatch report("\n")
+
+  seal root: ptr<HtmlNode> = dispatch html_parse(r.body)
+
+  seal title: str = dispatch html_title(root)
+  dispatch report("title: ")
+  dispatch report(title)
+  dispatch report("\n")
+
+  seal nel: int = dispatch html_count(root, "")
+  dispatch report("elements: ")
+  dispatch print_int(nel)
+  dispatch report("\n")
+
+  seal ps: int = dispatch html_count(root, "p")
+  dispatch report("<p> count: ")
+  dispatch print_int(ps)
+  dispatch report("\n")
+
+  cargo links: ListStr = dispatch html_links(root, url)
+  dispatch report("links:\n")
+  cargo i: int = 0
+  until i >= links.len {
+    check ALL {
+      "show first 8": i >= 8
+      failed {
+        dispatch report("  ")
+        dispatch report(dispatch liststr_get(addr links, i))
+        dispatch report("\n")
+      }
+    }
+    dispatch str_drop(dispatch liststr_get(addr links, i))
+    i = i + 1
+  }
+  dispatch liststr_free(addr links)
+
+  dispatch html_free(root)
+  dispatch net_resp_drop(r)
+  dispatch str_drop(title)
+  deliver 0
+}

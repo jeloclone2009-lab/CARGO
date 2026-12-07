@@ -1,0 +1,5 @@
+-- E012: if condition must be bool
+ship main() -> void {
+  if 1 {
+  }
+}

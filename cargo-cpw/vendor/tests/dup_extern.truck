@@ -1,0 +1,8 @@
+-- identical extern declarations merge silently (clean program)
+extern ship strlen(need s: ptr<byte>) -> int
+extern ship strlen(need s: ptr<byte>) -> int
+
+ship main() -> void {
+  cargo n: int = dispatch strlen("abc".ptr)
+  dispatch print_int(n)
+}

@@ -1,0 +1,15 @@
+import "../../../std/io.truck"
+
+-- E032: an immutable transit may not coexist with a transit_mut borrow of
+-- the same resource in the same call.
+
+ship show(need a: transit_mut int, need b: transit int) -> void {
+  a = b
+  deliver
+}
+
+ship main() -> int {
+  cargo x: int = 1
+  dispatch show(x, x)
+  deliver 0
+}

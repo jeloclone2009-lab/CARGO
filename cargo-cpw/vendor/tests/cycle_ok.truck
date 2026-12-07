@@ -1,0 +1,18 @@
+-- records may refer to themselves through ptr/slice indirection (clean program)
+record A {
+  next: ptr<A>
+}
+
+record B {
+  kids: slice<B>,
+  mate: ptr<B>,
+  tag: str
+}
+
+ship main() -> void {
+  cargo a: ptr<A> = make A
+  a^.next = make A
+  cargo b: B = B { kids = make B[0], mate = nowhere, tag = "root" }
+  cargo n: int = b.kids.len
+  deliver
+}

@@ -1,0 +1,34 @@
+-- tests/programs/calls_recursion.truck — recursion, default (want) parameters
+import "../../std/io.truck"
+
+ship fib(need n: int) -> int {
+  if n < 2 {
+    deliver n
+  }
+  deliver dispatch fib(n - 1) + dispatch fib(n - 2)
+}
+
+ship add(need a: int, want b: int = 10, want c: int = 100) -> int {
+  deliver a + b + c
+}
+
+ship gcd(need a: int, need b: int) -> int {
+  if b == 0 {
+    deliver a
+  }
+  deliver dispatch gcd(b, a % b)
+}
+
+ship main() -> int {
+  dispatch print_int(dispatch fib(15))
+  dispatch report("\n")
+  dispatch print_int(dispatch add(1))
+  dispatch report("\n")
+  dispatch print_int(dispatch add(1, 2))
+  dispatch report("\n")
+  dispatch print_int(dispatch add(1, 2, 3))
+  dispatch report("\n")
+  dispatch print_int(dispatch gcd(48, 36))
+  dispatch report("\n")
+  deliver 0
+}

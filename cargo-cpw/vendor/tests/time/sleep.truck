@@ -1,0 +1,56 @@
+-- tests/time/sleep.truck — sleep_ms / sleep_ns pause for at least the
+-- requested time; zero and negative values return immediately
+import "../../std/io.truck"
+import "../../std/time.truck"
+
+cargo failures: int = 0
+
+ship checkthat(need name: str, need good: bool) -> void {
+  if not good {
+    failures = failures + 1
+    dispatch report("FAIL: ")
+    dispatch report(name)
+    dispatch report("\n")
+  }
+  deliver
+}
+
+ship main() -> int {
+  -- 50 ms + 50 ms sleeps take at least 100 ms total
+  seal t: Timer = dispatch timer_start()
+  dispatch sleep_ms(50)
+  dispatch sleep_ms(50)
+  seal ms: int = dispatch timer_ms(t)
+  dispatch checkthat("2 x 50 ms >= 100", ms >= 100)
+  dispatch checkthat("2 x 50 ms sane", ms < 5000)
+
+  -- nanosecond sleep: 5 ms requested
+  seal t2: Timer = dispatch timer_start()
+  dispatch sleep_ns(5000000)
+  seal us2: int = dispatch timer_us(t2)
+  dispatch checkthat("5 ms sleep >= 5000 us", us2 >= 5000)
+
+  -- zero-duration sleeps return quickly (allow scheduler slack)
+  seal t3: Timer = dispatch timer_start()
+  dispatch sleep_ms(0)
+  dispatch sleep_ns(0)
+  dispatch sleep_ms(0 - 5)
+  seal ms3: int = dispatch timer_ms(t3)
+  dispatch checkthat("no-op sleeps fast", ms3 < 1000)
+
+  -- a 1.5 s sleep splits correctly into seconds + nanoseconds
+  seal t4: Timer = dispatch timer_start()
+  dispatch sleep_ms(1500)
+  seal ms4: int = dispatch timer_ms(t4)
+  dispatch checkthat("1500 ms >= 1500", ms4 >= 1500)
+  dispatch checkthat("1500 ms sane", ms4 < 6000)
+
+  check ALL {
+    "no failures": failures == 0
+    passed {
+      dispatch report("sleep: all ok\n")
+      deliver 0
+    }
+  }
+  deliver 1
+}

@@ -1,0 +1,8 @@
+ship main() -> int {
+  check ALL {
+    passed {
+    }
+    "a": true
+  }
+  deliver 0
+}

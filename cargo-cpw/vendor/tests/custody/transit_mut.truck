@@ -1,0 +1,47 @@
+import "../../std/io.truck"
+
+-- transit_mut (v1.5): a borrowed parameter the callee may write through.
+-- The owner keeps custody and every write is visible to the caller. A
+-- transit_mut borrow must be exclusive (errors/conflicting_mut_borrow), but
+-- immutable transits coexist freely with each other and with distinct roots.
+
+ship bump(need n: transit_mut int, need by: int) -> void {
+  n = n + by
+  deliver
+}
+
+ship fill(need xs: transit_mut slice<int>, need v: int) -> void {
+  cargo i: int = 0
+  until i >= xs.len {
+    xs[i] = v
+    i = i + 1
+  }
+  deliver
+}
+
+ship mix(need a: transit_mut int, need b: transit int, need c: transit int) -> void {
+  a = b + c
+  deliver
+}
+
+ship main() -> int {
+  cargo n: int = 10
+  dispatch bump(n, 5)
+  dispatch report("n=")
+  dispatch print_int(n)                    -- 15
+  dispatch report("\n")
+
+  cargo xs: slice<int> = make int[3]
+  dispatch fill(xs, 4)
+  dispatch report("xs=")
+  dispatch print_int(xs[0] + xs[1] + xs[2])  -- 12
+  dispatch report("\n")
+
+  cargo lo: int = 1
+  cargo hi: int = 2
+  dispatch mix(n, lo, hi)                  -- one mutable borrow, two immutable ones
+  dispatch report("n=")
+  dispatch print_int(n)                    -- 3
+  dispatch report("\n")
+  deliver 0
+}

@@ -1,0 +1,5 @@
+-- E007: field access on non-record type
+ship main() -> void {
+  cargo x: int = 1
+  cargo n: int = x.len
+}

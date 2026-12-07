@@ -1,0 +1,158 @@
+# CARGO is a CPU-only model. Standard GitHub-hosted runners are sufficient;
+# a GPU runner would not accelerate the current implementation.
+name: CARGO training
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Training steps for this run (60,000 is about 4.2 h at the measured rate)"
+        type: choice
+        required: true
+        default: "60000"
+        options:
+          - "20000"
+          - "40000"
+          - "60000"
+      books:
+        description: "Maximum Gutenberg text files to keep in the corpus"
+        type: choice
+        required: true
+        default: "1000"
+        options:
+          - "250"
+          - "500"
+          - "1000"
+      target_mb:
+        description: "Maximum raw Gutenberg corpus size in MiB"
+        type: choice
+        required: true
+        default: "256"
+        options:
+          - "64"
+          - "128"
+          - "256"
+      prompt:
+        description: "Prompt used for the final sample"
+        type: string
+        required: false
+        default: "The "
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "tests/**"
+      - "scripts/build_corpus.py"
+      - ".github/workflows/train.yml"
+
+permissions:
+  contents: read
+
+# Never let two runs write competing checkpoints at the same time.
+concurrency:
+  group: cargo-training
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350 # hosted GitHub jobs have a six-hour hard limit
+    env:
+      CARGO_STEPS: ${{ github.event.inputs.steps || '60000' }}
+      CARGO_BOOKS: ${{ github.event.inputs.books || '1000' }}
+      CARGO_TARGET_MB: ${{ github.event.inputs.target_mb || '256' }}
+      CARGO_PROMPT: ${{ github.event.inputs.prompt || 'The ' }}
+
+    steps:
+      - name: Check out CARGO
+        uses: actions/checkout@v4
+
+      - name: Install the Logistics compiler toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-dev clang python3
+
+      # Cache the checkpoint, tokenized data, and downloaded public-domain text.
+      # A unique key is needed because Actions cache entries are immutable.
+      - name: Restore training state and corpus
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/cargo-model.bin
+            build/corpus.ids
+            data/raw/
+            data/corpus_big.txt
+            data/gutenberg_manifest.csv
+          key: cargo-state-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            cargo-state-${{ runner.os }}-
+
+      - name: Restore the bundled seed checkpoint when the cache is cold
+        run: |
+          if [ ! -s build/cargo-model.bin ] && [ -s seed/cargo-model.bin ]; then
+            mkdir -p build
+            cp seed/cargo-model.bin build/cargo-model.bin
+            echo "Restored the bundled 5,000-step CARGO checkpoint"
+          fi
+
+      - name: Expand the English corpus
+        run: |
+          set -euo pipefail
+          python3 scripts/build_corpus.py \
+            --max-books "$CARGO_BOOKS" \
+            --target-mb "$CARGO_TARGET_MB" \
+            --max-author-death 1950 \
+            --delay 1.0 2>&1 | tee corpus-build.log
+          test -s data/corpus_big.txt
+          du -h data/corpus_big.txt
+
+      - name: Rebuild the Logistics compiler
+        run: |
+          cd vendor
+          ./build.sh
+
+      - name: Build CARGO and run all test suites
+        run: ./run_tests.sh
+
+      - name: Resume and train CARGO
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --corpus data/corpus_big.txt
+            --vocab data/bpe.tok
+            --embed 104 --fast 136 --med 168 --slow 144
+            --steps "$CARGO_STEPS"
+            --seq-len 48 --batch 2 --lr-milli 1
+            --ckpt-every 1000
+            --out build/cargo-model.bin
+            --ids-cache build/corpus.ids
+          )
+          if [ -s build/cargo-model.bin ]; then
+            echo "Resuming from build/cargo-model.bin"
+            ARGS+=(--init build/cargo-model.bin)
+          else
+            echo "No checkpoint found; starting a fresh model"
+          fi
+          stdbuf -oL ./build/cargo train "${ARGS[@]}" 2>&1 | tee train.log
+
+      - name: Generate a sample
+        run: |
+          ./build/cargo generate \
+            --model build/cargo-model.bin \
+            --prompt "$CARGO_PROMPT" \
+            --max 200 | tee sample.txt
+
+      - name: Upload the model and training records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-training-${{ github.run_number }}
+          path: |
+            build/cargo-model.bin
+            train.log
+            sample.txt
+            corpus-build.log
+            data/gutenberg_manifest.csv
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,0 +1,103 @@
+-- tests/numerics/scalar_basic.truck — scalar math values, special cases, FMA,
+-- clamping and aligned allocation (roadmap §8 acceptance: documented accuracy)
+import "../../std/io.truck"
+import "../../std/numerics/scalar.truck"
+
+extern ship printf(need f: ptr<byte>, need v: float) -> int32
+
+cargo fails: int = 0
+
+ship near(need name: str, need got: float, need wnt: float, need tol: float) -> void {
+  seal d: float = dispatch math_abs(got - wnt)
+  check ALL {
+    "within tolerance": d > tol
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship expect_true(need name: str, need ok: bool) -> void {
+  check ALL {
+    "expected true": not ok
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship main() -> int {
+  dispatch near("sqrt 2", dispatch sqrt(2.0), 1.4142135623730951, 0.000000000001)
+  dispatch near("exp 1", dispatch exp(1.0), 2.718281828459045, 0.000000000001)
+  dispatch near("log e", dispatch log(2.718281828459045), 1.0, 0.000000000001)
+  dispatch near("sin pi/2", dispatch sin(1.5707963267948966), 1.0, 0.000000000001)
+  dispatch near("cos pi", dispatch cos(3.141592653589793), -1.0, 0.000000000001)
+  dispatch near("tanh 0", dispatch tanh(0.0), 0.0, 0.000000000001)
+  dispatch near("tanh 1", dispatch tanh(1.0), 0.7615941559557649, 0.000000000001)
+  dispatch near("pow 2^10", dispatch pow(2.0, 10.0), 1024.0, 0.000000000001)
+  dispatch near("fma", dispatch math_fma(2.0, 3.0, 1.0), 7.0, 0.0)
+  dispatch near("rsqrt 4", dispatch math_rsqrt(4.0), 0.5, 0.000000000000001)
+  dispatch near("recip 8", dispatch math_recip(8.0), 0.125, 0.000000000000001)
+  dispatch near("hypot", dispatch hypot(3.0, 4.0), 5.0, 0.000000000001)
+  dispatch near("cbrt 27", dispatch cbrt(27.0), 3.0, 0.000000000001)
+  dispatch near("floor", dispatch math_floor(2.7), 2.0, 0.0)
+  dispatch near("ceil", dispatch math_ceil(2.1), 3.0, 0.0)
+  dispatch near("round half away", dispatch math_round(2.5), 3.0, 0.0)
+  dispatch near("round -2.5", dispatch math_round(-2.5), 0.0 - 3.0, 0.0)
+  dispatch near("trunc", dispatch math_trunc(-2.7), 0.0 - 2.0, 0.0)
+  dispatch near("clamp", dispatch math_clamp(5.0, 0.0, 3.0), 3.0, 0.0)
+  dispatch near("clamp low", dispatch math_clamp(0.0 - 5.0, 0.0 - 3.0, 3.0), 0.0 - 3.0, 0.0)
+
+  -- special values (IEEE-754 through libm)
+  seal nan: float = dispatch sqrt(-1.0)
+  dispatch expect_true("sqrt(-1) is NaN", dispatch math_is_nan(nan))
+  dispatch expect_true("NaN is NaN", dispatch math_is_nan(nan * 2.0))
+  dispatch expect_true("inf is inf", dispatch math_is_inf(dispatch exp(1000.0)))
+  dispatch expect_true("log 0 = -inf", dispatch math_is_inf(dispatch log(0.0)))
+  dispatch near("fmin with NaN", dispatch math_min(1.0, nan), 1.0, 0.0)
+  dispatch near("fmax with NaN", dispatch math_max(1.0, nan), 1.0, 0.0)
+  dispatch expect_true("sign of -3", dispatch math_sign(-3.0) == (-1))
+  dispatch expect_true("sign of 7", dispatch math_sign(7.0) == 1)
+
+  -- float32 set (extern float ABI verified end to end)
+  seal f: float32 = dispatch math_sqrtf(4.0)
+  dispatch near("sqrtf", convert float(f), 2.0, 0.000001)
+  seal g: float32 = dispatch math_fmaf(1.5, 2.0, 0.5)
+  dispatch near("fmaf", convert float(g), 3.5, 0.000001)
+  seal t: float32 = dispatch math_tanhf(1.0)
+  dispatch near("tanhf", convert float(t), 0.7615941, 0.000001)
+  dispatch expect_true("f32 NaN", dispatch math_is_nanf(dispatch math_logf(-1.0)))
+
+  -- integer helpers
+  dispatch expect_true("abs -5", dispatch math_abs_i(0 - 5) == 5)
+  dispatch expect_true("min/max", dispatch math_min_i(3, 9) == 3 and dispatch math_max_i(3, 9) == 9)
+  dispatch expect_true("clamp i", dispatch math_clamp_i(11, 0, 10) == 10)
+
+  -- aligned allocation guarantees (16/32/64)
+  cargo addr64: int = convert int(dispatch math_align_alloc(256, 64))
+  dispatch expect_true("64-aligned", addr64 % 64 == 0 and addr64 != 0)
+  cargo addr32: int = convert int(dispatch math_align_zalloc(128, 32))
+  dispatch expect_true("32-aligned zeroed", addr32 % 32 == 0 and addr32 != 0)
+  seal zp: ptr<byte> = dispatch math_align_zalloc(64, 32)
+  dispatch expect_true("zeroed content", convert int(zp[0]) == 0 and convert int(zp[63]) == 0)
+  drop zp
+  dispatch expect_true("align_up", dispatch math_align_up(70, 64) == 128)
+
+  check ALL {
+    "failures": fails > 0
+    passed {
+      dispatch report("scalar_basic: FAILED\n")
+      deliver 1
+    }
+  }
+  dispatch report("all ok\n")
+  deliver 0
+}

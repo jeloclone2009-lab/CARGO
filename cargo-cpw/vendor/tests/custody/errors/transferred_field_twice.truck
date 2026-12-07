@@ -1,0 +1,12 @@
+import "../../../std/io.truck"
+
+-- E028: a manifest field can be transferred out only once.
+
+ship main() -> int {
+  manifest m {
+    cargo data: slice<int> = make int[2]
+  }
+  cargo first: slice<int> = transfer m.data
+  cargo second: slice<int> = transfer m.data
+  deliver 0
+}

@@ -1,0 +1,13 @@
+import "../../../std/io.truck"
+
+-- E022: 'transit_mut' borrows a variable's storage; a literal has none.
+
+ship setv(need p: transit_mut int, need v: int) -> void {
+  p = v
+  deliver
+}
+
+ship main() -> int {
+  dispatch setv(3, 1)
+  deliver 0
+}

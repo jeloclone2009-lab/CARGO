@@ -1,0 +1,724 @@
+-- src/cpw.truck — Composite Precision Weights (CPW)
+--
+-- One CPW value is ONE logical trainable parameter. It is stored as a sign, a
+-- binary scale (exponent) and four 16-bit mantissa chunks:
+--
+--     value = (-1)^sign * M * 2^(exp - 61)
+--     M     = c0*2^48 + c1*2^32 + c2*2^16 + c3
+--
+-- M is kept in [2^61, 2^62), so c0 is in [0x2000, 0x3FFF]. That makes the
+-- representation canonical (every finite float32 has exactly one encoding),
+-- gives 62 bits of mantissa (relative resolution 2^-61) and keeps M inside a
+-- signed 64-bit word, which is what the adder needs.
+--
+-- Chunk precision modes:
+--     0 Low    = c0            (14 significant bits, relative error <= 2^-13)
+--     1 Medium = c0,c1         (30 bits)
+--     2 High   = c0,c1,c2      (46 bits)
+--     3 Full   = c0..c3        (62 bits)
+--
+-- Arithmetic is exact integer limb arithmetic. Addition aligns exponents and
+-- rounds the shifted-out bits of the smaller operand (sticky rounding), so its
+-- error is at most one ulp of the larger operand. Multiplication is a 4x4 limb
+-- schoolbook product with carry propagation; the result keeps the top 64 bits
+-- and is renormalized (error < 2^-60 relative). Division is computed through
+-- float64 (error <= 1 float64 ulp, 2^-52 relative) and is used only outside
+-- hot loops; the optimizer never divides.
+--
+-- Storage: six little-endian int32 words per value (sign, exp, c0, c1, c2, c3).
+
+import "std/io.truck"
+import "std/str.truck"
+import "std/numerics/scalar.truck"
+
+seal CPW_MODE_LOW: int = 0
+seal CPW_MODE_MED: int = 1
+seal CPW_MODE_HIGH: int = 2
+seal CPW_MODE_FULL: int = 3
+
+seal CPW_EXP_MIN: int = 0 - 1000000
+seal CPW_EXP_MAX: int = 1000000
+seal CPW_INVALID: int = 0 - 2000000000
+
+record Cpw {
+  sign: int32,
+  exp: int32,
+  c0: int32,
+  c1: int32,
+  c2: int32,
+  c3: int32
+}
+
+-- ---------------------------------------------------------- allocation
+
+ship alloc_cpw(need n: int) -> slice<Cpw> {
+  seal s: slice<Cpw> = make Cpw[n]
+  deliver s
+}
+
+-- ------------------------------------------------------------- bit helpers
+
+ship f32_bits(need x: float32) -> int32 {
+  cargo v: float32 = x
+  seal p: ptr<float32> = addr v
+  seal ip: ptr<int32> = convert ptr<int32>(p)
+  deliver ip^
+}
+
+ship f32_from_bits(need b: int32) -> float32 {
+  cargo v: int32 = b
+  seal p: ptr<int32> = addr v
+  seal fp: ptr<float32> = convert ptr<float32>(p)
+  deliver fp^
+}
+
+-- 64-bit mantissa of a CPW value.
+ship cpw_mant(need c: Cpw) -> int {
+  deliver (convert int(c.c0) shl 48) bor (convert int(c.c1) shl 32) bor
+         (convert int(c.c2) shl 16) bor convert int(c.c3)
+}
+
+-- Normalize (sign, e2, m) meaning value = (-1)^sign * m * 2^e2 into the
+-- canonical Cpw form. m may be any non-negative int64.
+ship cpw_norm(need sign: int, need e2: int, need m: int) -> Cpw {
+  check ALL {
+    "m == 0": m == 0
+    passed {
+      deliver Cpw { sign = 0, exp = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+    }
+  }
+  cargo mm: int = m
+  cargo ee: int = e2
+  cargo neg: int = sign
+  check ALL {
+    "m < 0": mm < 0
+    passed {
+      mm = 0 - mm
+      neg = 1 - neg
+    }
+  }
+  until mm >= 2305843009213693952 {
+    mm = mm shl 1
+    ee = ee - 1
+  }
+  until mm < 4611686018427387904 {
+    mm = mm shr 1
+    ee = ee + 1
+  }
+  deliver Cpw {
+    sign = convert int32(neg band 1),
+    exp = convert int32(ee + 61),
+    c0 = convert int32((mm shr 48) band 65535),
+    c1 = convert int32((mm shr 32) band 65535),
+    c2 = convert int32((mm shr 16) band 65535),
+    c3 = convert int32(mm band 65535)
+  }
+}
+
+-- ------------------------------------------------------------ construction
+
+ship cpw_zero() -> Cpw {
+  deliver Cpw { sign = 0, exp = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+}
+
+-- Encode a float32 exactly. Every finite float32 has a 24-bit significand, so
+-- it fits the 62-bit CPW mantissa without rounding. NaN/Inf map to an invalid
+-- marker (exp = CPW_INVALID) that validation rejects.
+ship cpw_from_f32(need x: float32) -> Cpw {
+  seal bits: int32 = dispatch f32_bits(x)
+  seal s: int = (convert int(bits) shr 31) band 1
+  seal biased: int = (convert int(bits) shr 23) band 255
+  seal mant: int = convert int(bits) band 8388607
+  check ALL {
+    "biased == 255": biased == 255
+    passed {
+      deliver Cpw { sign = convert int32(s), exp = convert int32(CPW_INVALID), c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+    }
+  }
+  check ALL {
+    "normal": biased > 0
+    passed {
+      seal m24: int = mant bor 8388608
+      -- value = m24 * 2^(biased-150)
+      deliver dispatch cpw_norm(s, biased - 150, m24)
+    }
+  }
+  check ALL {
+    "zero": mant == 0
+    passed {
+      deliver Cpw { sign = 0, exp = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+    }
+  }
+  -- denormal: value = mant * 2^-149
+  deliver dispatch cpw_norm(s, 0 - 149, mant)
+}
+
+-- Encode a float64. The value is scaled into [2^61, 2^62); float64 has 53
+-- significant bits, so the integer mantissa is exact.
+ship cpw_from_f64(need x: float) -> Cpw {
+  seal ax: float = dispatch fabs(x)
+  check ALL {
+    "ax == 0": ax == 0.0
+    passed {
+      deliver Cpw { sign = 0, exp = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+    }
+  }
+  check ALL {
+    "not finite": ax > 1000000000000000000000000.0
+    passed {
+      deliver Cpw { sign = 0, exp = convert int32(CPW_INVALID), c0 = 0, c1 = 0, c2 = 0, c3 = 0 }
+    }
+  }
+  cargo v: float = ax
+  cargo e: int = 0
+  until v >= 2305843009213693952.0 {
+    v = v * 2.0
+    e = e - 1
+  }
+  until v < 4611686018427387904.0 {
+    v = v * 0.5
+    e = e + 1
+  }
+  seal m: int = convert int(v)
+  cargo s: int = 0
+  check ALL {
+    "x < 0": x < 0.0
+    passed { s = 1 }
+  }
+  deliver dispatch cpw_norm(s, e, m)
+}
+
+-- Exact decode to float32: take the top 24 bits of M, round to nearest even.
+ship cpw_to_f32(need c: Cpw) -> float32 {
+  check ALL {
+    "zero": dispatch cpw_is_zero(c)
+    passed {
+      deliver 0.0
+    }
+  }
+  check ALL {
+    "invalid": convert int(c.exp) < CPW_EXP_MIN
+    passed {
+      deliver 0.0
+    }
+  }
+  seal m: int = dispatch cpw_mant(c)
+  -- value = m * 2^(exp-61); m in [2^61, 2^62); top 24 bits are m >> 38
+  seal m24: int = m shr 38
+  seal rem: int = m band ((1 shl 38) - 1)
+  seal half: int = 1 shl 37
+  cargo inc: int = 0
+  check ALL {
+    "round up": rem > half
+    passed { inc = 1 }
+  }
+  check ALL {
+    "ties to even": rem == half and (m24 band 1) == 1
+    passed { inc = 1 }
+  }
+  cargo mm: int = m24 + inc
+  cargo e: int = convert int(c.exp)
+  check ALL {
+    "carry out": mm == 16777216
+    passed {
+      mm = mm shr 1
+      e = e + 1
+    }
+  }
+  -- value = mm * 2^(e-61) = mm * 2^(e-23); float32: mm * 2^(biased-150)
+  -- => biased = e + 127
+  seal biased: int = e + 127
+  check ALL {
+    "overflow": biased >= 255
+    passed {
+      deliver dispatch f32_from_bits(convert int32((convert int(c.sign) shl 31) bor 2139095040))
+    }
+  }
+  check ALL {
+    "underflow": biased <= 0
+    passed {
+      cargo sh: int = 1 - biased
+      check ALL {
+        "too small": sh >= 24
+        passed {
+          deliver dispatch f32_from_bits(convert int32(convert int(c.sign) shl 31))
+        }
+      }
+      seal dm: int = mm shr sh
+      deliver dispatch f32_from_bits(convert int32((convert int(c.sign) shl 31) bor dm))
+    }
+  }
+  seal bits: int = (convert int(c.sign) shl 31) bor (biased shl 23) bor (mm band 8388607)
+  deliver dispatch f32_from_bits(convert int32(bits))
+}
+
+-- Decode to float64 (M rounds to 53 bits; scaling by a power of two is exact).
+ship cpw_to_f64(need c: Cpw) -> float {
+  check ALL {
+    "zero": dispatch cpw_is_zero(c)
+    passed { deliver 0.0 }
+  }
+  check ALL {
+    "invalid": convert int(c.exp) < CPW_EXP_MIN
+    passed { deliver 0.0 }
+  }
+  seal m: int = dispatch cpw_mant(c)
+  seal v: float = convert float(m)
+  seal p: float = dispatch exp2(convert float(convert int(c.exp) - 61))
+  cargo r: float = v * p
+  check ALL {
+    "negative": c.sign == 1
+    passed { r = 0.0 - r }
+  }
+  deliver r
+}
+
+-- ------------------------------------------------------------- predicates
+
+ship cpw_is_zero(need c: Cpw) -> bool {
+  deliver c.c0 == 0 and c.c1 == 0 and c.c2 == 0 and c.c3 == 0
+}
+
+-- Structural validity: chunk ranges, canonical c0 window, exponent range.
+ship cpw_valid(need c: Cpw) -> bool {
+  check ALL {
+    "sign": c.sign == 0 or c.sign == 1
+    passed { }
+    failed { deliver false }
+  }
+  cargo z: int = convert int(c.c0) + convert int(c.c1) + convert int(c.c2) + convert int(c.c3)
+  check ALL {
+    "zero canonical": z == 0
+    passed {
+      deliver convert int(c.exp) == 0 and c.sign == 0
+    }
+  }
+  check ALL {
+    "c0 window": convert int(c.c0) >= 8192 and convert int(c.c0) <= 16383
+    passed { }
+    failed { deliver false }
+  }
+  check ALL {
+    "c1 range": convert int(c.c1) >= 0 and convert int(c.c1) <= 65535
+    passed { }
+    failed { deliver false }
+  }
+  check ALL {
+    "c2 range": convert int(c.c2) >= 0 and convert int(c.c2) <= 65535
+    passed { }
+    failed { deliver false }
+  }
+  check ALL {
+    "c3 range": convert int(c.c3) >= 0 and convert int(c.c3) <= 65535
+    passed { }
+    failed { deliver false }
+  }
+  check ALL {
+    "exp range": convert int(c.exp) >= CPW_EXP_MIN and convert int(c.exp) <= CPW_EXP_MAX
+    passed { }
+    failed { deliver false }
+  }
+  deliver true
+}
+
+ship cpw_is_finite(need c: Cpw) -> bool {
+  deliver convert int(c.exp) >= CPW_EXP_MIN and convert int(c.exp) <= CPW_EXP_MAX
+}
+
+-- --------------------------------------------------------------- arithmetic
+
+-- Shift a mantissa right by d with sticky rounding (round half up).
+ship cpw_shr_round(need m: int, need d: int) -> int {
+  check ALL {
+    "d <= 0": d <= 0
+    passed { deliver m }
+  }
+  check ALL {
+    "d >= 62": d >= 62
+    passed { deliver 0 }
+  }
+  seal lost: int = m band ((1 shl d) - 1)
+  seal half: int = 1 shl (d - 1)
+  cargo q: int = m shr d
+  check ALL {
+    "lost >= half": lost >= half
+    passed { q = q + 1 }
+  }
+  deliver q
+}
+
+-- Align both operands to the smaller exponent, then add signed mantissas.
+ship cpw_add(need a: Cpw, need b: Cpw) -> Cpw {
+  check ALL {
+    "a zero": dispatch cpw_is_zero(a)
+    passed {
+      deliver dispatch cpw_norm(convert int(b.sign), convert int(b.exp) - 61, dispatch cpw_mant(b))
+    }
+  }
+  check ALL {
+    "b zero": dispatch cpw_is_zero(b)
+    passed {
+      deliver dispatch cpw_norm(convert int(a.sign), convert int(a.exp) - 61, dispatch cpw_mant(a))
+    }
+  }
+  cargo ea: int = convert int(a.exp)
+  cargo eb: int = convert int(b.exp)
+  cargo ma: int = dispatch cpw_mant(a)
+  cargo mb: int = dispatch cpw_mant(b)
+  until ea >= eb {
+    ma = dispatch cpw_shr_round(ma, 1)
+    ea = ea + 1
+  }
+  until eb >= ea {
+    mb = dispatch cpw_shr_round(mb, 1)
+    eb = eb + 1
+  }
+  cargo sa: int = ma
+  cargo sb: int = mb
+  check ALL {
+    "a negative": a.sign == 1
+    passed { sa = 0 - ma }
+  }
+  check ALL {
+    "b negative": b.sign == 1
+    passed { sb = 0 - mb }
+  }
+  seal sum: int = sa + sb
+  check ALL {
+    "sum == 0": sum == 0
+    passed { deliver dispatch cpw_zero() }
+  }
+  deliver dispatch cpw_norm(0, ea - 61, sum)
+}
+
+ship cpw_neg(need a: Cpw) -> Cpw {
+  check ALL {
+    "zero": dispatch cpw_is_zero(a)
+    passed { deliver a }
+  }
+  deliver Cpw {
+    sign = convert int32(1 - convert int(a.sign)),
+    exp = a.exp,
+    c0 = a.c0,
+    c1 = a.c1,
+    c2 = a.c2,
+    c3 = a.c3
+  }
+}
+
+ship cpw_sub(need a: Cpw, need b: Cpw) -> Cpw {
+  deliver dispatch cpw_add(a, dispatch cpw_neg(b))
+}
+
+-- 4x4 unsigned limb product with carry propagation, then keep the top 64 bits.
+ship cpw_mul(need a: Cpw, need b: Cpw) -> Cpw {
+  check ALL {
+    "a zero": dispatch cpw_is_zero(a)
+    passed { deliver dispatch cpw_zero() }
+  }
+  check ALL {
+    "b zero": dispatch cpw_is_zero(b)
+    passed { deliver dispatch cpw_zero() }
+  }
+  -- limb 0 is the least significant chunk (c3)
+  seal la: array<int32, 4> = [a.c3, a.c2, a.c1, a.c0]
+  seal lb: array<int32, 4> = [b.c3, b.c2, b.c1, b.c0]
+  cargo p: array<int32, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+  cargo i: int = 0
+  until i >= 4 {
+    cargo carry: int = 0
+    cargo j: int = 0
+    until j >= 4 {
+      seal cur: int = convert int(p[i + j]) + convert int(la[i]) * convert int(lb[j]) + carry
+      p[i + j] = convert int32(cur band 65535)
+      carry = cur shr 16
+      j = j + 1
+    }
+    cargo k: int = i + 4
+    until carry == 0 or k >= 8 {
+      seal cur: int = convert int(p[k]) + carry
+      p[k] = convert int32(cur band 65535)
+      carry = cur shr 16
+      k = k + 1
+    }
+    i = i + 1
+  }
+  seal hi: int = (convert int(p[7]) shl 48) bor (convert int(p[6]) shl 32) bor
+                (convert int(p[5]) shl 16) bor convert int(p[4])
+  seal lo: int = (convert int(p[3]) shl 48) bor (convert int(p[2]) shl 32) bor
+                (convert int(p[1]) shl 16) bor convert int(p[0])
+  cargo mm: int = hi
+  cargo sh: int = 0
+  until mm >= 2305843009213693952 {
+    mm = mm shl 1
+    sh = sh + 1
+  }
+  check ALL {
+    "sh > 0": sh > 0
+    passed {
+      seal pull: int = lo shr (64 - sh)
+      mm = mm bor (pull band ((1 shl sh) - 1))
+    }
+  }
+  -- value = mm * 2^(ea+eb-58-sh)
+  seal e2: int = convert int(a.exp) + convert int(b.exp) - 58 - sh
+  seal s: int = (convert int(a.sign) + convert int(b.sign)) band 1
+  deliver dispatch cpw_norm(s, e2, mm)
+}
+
+-- Division through float64. Used by tests and normalization helpers only.
+ship cpw_div(need a: Cpw, need b: Cpw) -> Cpw {
+  check ALL {
+    "b zero": dispatch cpw_is_zero(b)
+    passed { deliver dispatch cpw_zero() }
+  }
+  seal x: float = dispatch cpw_to_f64(a)
+  seal y: float = dispatch cpw_to_f64(b)
+  deliver dispatch cpw_from_f64(x / y)
+}
+
+-- Compare values: -1 when a < b, 0 when equal, 1 when a > b.
+ship cpw_cmp(need a: Cpw, need b: Cpw) -> int {
+  check ALL {
+    "both zero": dispatch cpw_is_zero(a) and dispatch cpw_is_zero(b)
+    passed { deliver 0 }
+  }
+  check ALL {
+    "a zero": dispatch cpw_is_zero(a)
+    passed {
+      check ALL {
+        "b negative": b.sign == 1
+        passed { deliver 1 }
+      }
+      deliver 0 - 1
+    }
+  }
+  check ALL {
+    "b zero": dispatch cpw_is_zero(b)
+    passed {
+      check ALL {
+        "a negative": a.sign == 1
+        passed { deliver 0 - 1 }
+      }
+      deliver 1
+    }
+  }
+  check ALL {
+    "signs differ": a.sign != b.sign
+    passed {
+      check ALL {
+        "a negative": a.sign == 1
+        passed { deliver 0 - 1 }
+      }
+      deliver 1
+    }
+  }
+  seal ma: int = dispatch cpw_mant(a)
+  seal mb: int = dispatch cpw_mant(b)
+  cargo c: int = 0
+  check ALL {
+    "exp a > exp b": convert int(a.exp) > convert int(b.exp)
+    passed { c = 1 }
+  }
+  check ALL {
+    "exp a < exp b": convert int(a.exp) < convert int(b.exp)
+    passed { c = 0 - 1 }
+  }
+  check ALL {
+    "exp equal": convert int(a.exp) == convert int(b.exp)
+    passed {
+      check ALL {
+        "ma > mb": ma > mb
+        passed { c = 1 }
+      }
+      check ALL {
+        "ma < mb": ma < mb
+        passed { c = 0 - 1 }
+      }
+    }
+  }
+  check ALL {
+    "negative values": a.sign == 1
+    passed { c = 0 - c }
+  }
+  deliver c
+}
+
+-- Multiply by a power of two (exact; adjusts the exponent only).
+ship cpw_scale_pow2(need a: Cpw, need k: int) -> Cpw {
+  check ALL {
+    "zero": dispatch cpw_is_zero(a)
+    passed { deliver a }
+  }
+  deliver Cpw {
+    sign = a.sign,
+    exp = convert int32(convert int(a.exp) + k),
+    c0 = a.c0,
+    c1 = a.c1,
+    c2 = a.c2,
+    c3 = a.c3
+  }
+}
+
+-- ------------------------------------------------------- precision modes
+
+-- Decode using only the first mode+1 chunks. Lower modes drop low chunks,
+-- which is exactly the inference-time approximation CARGO can select.
+ship cpw_decode_mode(need c: Cpw, need mode: int) -> float32 {
+  cargo use: int = mode
+  check ALL {
+    "clamp low": use < 0
+    passed { use = 0 }
+  }
+  check ALL {
+    "clamp high": use > 3
+    passed { use = 3 }
+  }
+  check ALL {
+    "zero": dispatch cpw_is_zero(c)
+    passed { deliver 0.0 }
+  }
+  seal m: int = dispatch cpw_mant(c)
+  cargo mm: int = m
+  check ALL {
+    "mode 0": use == 0
+    passed { mm = (m shr 48) shl 48 }
+  }
+  check ALL {
+    "mode 1": use == 1
+    passed { mm = (m shr 32) shl 32 }
+  }
+  check ALL {
+    "mode 2": use == 2
+    passed { mm = (m shr 16) shl 16 }
+  }
+  seal reduced: Cpw = Cpw {
+    sign = c.sign,
+    exp = c.exp,
+    c0 = convert int32((mm shr 48) band 65535),
+    c1 = convert int32((mm shr 32) band 65535),
+    c2 = convert int32((mm shr 16) band 65535),
+    c3 = convert int32(mm band 65535)
+  }
+  deliver dispatch cpw_to_f32(reduced)
+}
+
+-- Relative error of a precision mode against the full representation.
+ship cpw_mode_error(need c: Cpw, need mode: int) -> float {
+  seal full: float = dispatch cpw_to_f64(c)
+  check ALL {
+    "zero": full == 0.0
+    passed { deliver 0.0 }
+  }
+  seal low: float = convert float(dispatch cpw_decode_mode(c, mode))
+  cargo d: float = low - full
+  check ALL {
+    "d < 0": d < 0.0
+    passed { d = 0.0 - d }
+  }
+  deliver d / (dispatch fabs(full) + 0.000000000001)
+}
+
+-- Dot product computed entirely in CPW at a given precision mode. This is the
+-- reference implementation used to measure CPW arithmetic overhead; the model's
+-- hot loops decode once and run in float32 instead.
+ship cpw_dot_mode(need a: slice<Cpw>, need b: slice<Cpw>, need n: int, need mode: int) -> float32 {
+  cargo acc: float32 = 0.0
+  cargo i: int = 0
+  until i >= n {
+    seal x: float32 = dispatch cpw_decode_mode(a[i], mode)
+    seal y: float32 = dispatch cpw_decode_mode(b[i], mode)
+    acc = acc + x * y
+    i = i + 1
+  }
+  deliver acc
+}
+
+-- ------------------------------------------------------------ serialization
+
+-- Six little-endian int32 words per value.
+ship cpw_push(need buf: slice<byte>, need off: int, need c: Cpw) -> int {
+  dispatch cpw_push_i32(buf, off, convert int(c.sign))
+  dispatch cpw_push_i32(buf, off + 4, convert int(c.exp))
+  dispatch cpw_push_i32(buf, off + 8, convert int(c.c0))
+  dispatch cpw_push_i32(buf, off + 12, convert int(c.c1))
+  dispatch cpw_push_i32(buf, off + 16, convert int(c.c2))
+  dispatch cpw_push_i32(buf, off + 20, convert int(c.c3))
+  deliver 24
+}
+
+ship cpw_push_i32(need buf: slice<byte>, need off: int, need v: int) -> void {
+  buf[off] = convert byte(v band 255)
+  buf[off + 1] = convert byte((v shr 8) band 255)
+  buf[off + 2] = convert byte((v shr 16) band 255)
+  buf[off + 3] = convert byte((v shr 24) band 255)
+  deliver
+}
+
+ship cpw_i32_at(need buf: slice<byte>, need off: int) -> int {
+  seal b0: int = convert int(buf[off])
+  seal b1: int = convert int(buf[off + 1])
+  seal b2: int = convert int(buf[off + 2])
+  seal b3: int = convert int(buf[off + 3])
+  cargo v: int = b0 bor (b1 shl 8) bor (b2 shl 16) bor (b3 shl 24)
+  check ALL {
+    "negative": (b3 band 128) != 0
+    passed { v = v bor (0 - 4294967296) }
+  }
+  deliver v
+}
+
+-- Read a CPW at off; sets ok to 0 on any invalid encoding.
+ship cpw_read(need buf: slice<byte>, need off: int, need ok: ptr<int>) -> Cpw {
+  seal sign: int = dispatch cpw_i32_at(buf, off)
+  seal exp: int = dispatch cpw_i32_at(buf, off + 4)
+  seal c0: int = dispatch cpw_i32_at(buf, off + 8)
+  seal c1: int = dispatch cpw_i32_at(buf, off + 12)
+  seal c2: int = dispatch cpw_i32_at(buf, off + 16)
+  seal c3: int = dispatch cpw_i32_at(buf, off + 20)
+  seal c: Cpw = Cpw { sign = convert int32(sign), exp = convert int32(exp),
+                      c0 = convert int32(c0), c1 = convert int32(c1),
+                      c2 = convert int32(c2), c3 = convert int32(c3) }
+  check ALL {
+    "valid": dispatch cpw_valid(c)
+    passed { }
+    failed { ok^ = 0 }
+  }
+  deliver c
+}
+
+-- Human-readable chunk form used by diagnostics and tests.
+ship cpw_show(need c: Cpw) -> str {
+  cargo a: str = dispatch str_from_int(convert int(c.sign))
+  cargo b: str = dispatch str_from_int(convert int(c.exp))
+  cargo d: str = dispatch str_from_int(convert int(c.c0))
+  cargo e: str = dispatch str_from_int(convert int(c.c1))
+  cargo f: str = dispatch str_from_int(convert int(c.c2))
+  cargo g: str = dispatch str_from_int(convert int(c.c3))
+  cargo p1: str = dispatch str_concat(a, ":")
+  cargo p2: str = dispatch str_concat(p1, b)
+  cargo p3: str = dispatch str_concat(p2, ":")
+  cargo p4: str = dispatch str_concat(p3, d)
+  cargo p5: str = dispatch str_concat(p4, ":")
+  cargo p6: str = dispatch str_concat(p5, e)
+  cargo p7: str = dispatch str_concat(p6, ":")
+  cargo p8: str = dispatch str_concat(p7, f)
+  cargo p9: str = dispatch str_concat(p8, ":")
+  cargo out: str = dispatch str_concat(p9, g)
+  dispatch str_drop(a)
+  dispatch str_drop(b)
+  dispatch str_drop(d)
+  dispatch str_drop(e)
+  dispatch str_drop(f)
+  dispatch str_drop(g)
+  dispatch str_drop(p1)
+  dispatch str_drop(p2)
+  dispatch str_drop(p3)
+  dispatch str_drop(p4)
+  dispatch str_drop(p5)
+  dispatch str_drop(p6)
+  dispatch str_drop(p7)
+  dispatch str_drop(p8)
+  dispatch str_drop(p9)
+  deliver out
+}

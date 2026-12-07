@@ -1,0 +1,14 @@
+import "../../../std/io.truck"
+
+-- E028: assigning to a field that was transferred out of the manifest is use
+-- after move (checked before the manifest-as-unit rule).
+
+ship main() -> int {
+  manifest m {
+    cargo tag: int = 7
+    cargo data: slice<int> = make int[2]
+  }
+  cargo taken: slice<int> = transfer m.data
+  m.data = make int[1]
+  deliver 0
+}

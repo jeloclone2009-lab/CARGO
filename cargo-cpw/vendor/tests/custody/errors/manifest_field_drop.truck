@@ -1,0 +1,7 @@
+-- E033: a manifest's resources are disposed as a unit (release the manifest)
+ship main() -> void {
+  manifest m {
+    cargo data: slice<int> = make int[2]
+  }
+  drop m.data
+}

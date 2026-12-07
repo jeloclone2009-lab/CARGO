@@ -1,0 +1,71 @@
+import "../../std/io.truck"
+
+ship sum(need xs: slice<int>) -> int {
+  cargo total: int = 0
+  route x in xs {
+    total = total + x
+  }
+  deliver total
+}
+
+ship main() -> int {
+  cargo xs: slice<int> = make int[5]
+  xs[0] = 10
+  xs[1] = 20
+  xs[2] = 30
+  xs[3] = 40
+  xs[4] = 50
+
+  dispatch report("sum ")
+  dispatch print_int(dispatch sum(xs))
+  dispatch report("\n")
+
+  route i, x in xs {
+    if i == 2 {
+      skip
+    }
+    dispatch print_int(i)
+    dispatch print_int(x)
+    dispatch report(" ")
+  }
+  dispatch report("\n")
+
+  cargo count: int = 0
+  repeat 3 as n {
+    count = count + n
+  }
+  dispatch report("repeat ")
+  dispatch print_int(count)
+  dispatch report("\n")
+
+  cargo n: int = 0
+  until n >= 3 {
+    n = n + 1
+  }
+  dispatch report("until ")
+  dispatch print_int(n)
+  dispatch report("\n")
+
+  cargo c: int = 0
+  cycle {
+    c = c + 1
+    if c == 4 {
+      abort
+    }
+  }
+  dispatch report("cycle ")
+  dispatch print_int(c)
+  dispatch report("\n")
+
+  cargo seen: int = 0
+  route i, x in xs {
+    if x == 30 {
+      handoff
+    }
+    seen = seen + 1
+  }
+  dispatch report("handoff ")
+  dispatch print_int(seen)
+  dispatch report("\n")
+  deliver 0
+}

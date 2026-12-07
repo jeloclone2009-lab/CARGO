@@ -1,0 +1,5 @@
+ship main() -> void {
+  dispatch ALL {
+  }
+  deliver
+}

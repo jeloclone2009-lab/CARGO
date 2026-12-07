@@ -1,0 +1,9 @@
+-- E019: function declared twice
+ship f() -> void {
+}
+
+ship f() -> void {
+}
+
+ship main() -> void {
+}

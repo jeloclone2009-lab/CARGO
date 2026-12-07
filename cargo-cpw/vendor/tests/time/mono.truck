@@ -1,0 +1,54 @@
+-- tests/time/mono.truck — the monotonic clock never goes backwards and the
+-- wall clock agrees with time_epoch() within a second
+import "../../std/io.truck"
+import "../../std/time.truck"
+
+cargo failures: int = 0
+
+ship checkthat(need name: str, need good: bool) -> void {
+  if not good {
+    failures = failures + 1
+    dispatch report("FAIL: ")
+    dispatch report(name)
+    dispatch report("\n")
+  }
+  deliver
+}
+
+ship tonsec(need t: TimeSpec) -> int {
+  deliver t.sec * 1000000000 + t.nsec
+}
+
+ship main() -> int {
+  seal m1: TimeSpec = dispatch time_mono()
+  dispatch sleep_ms(25)
+  seal m2: TimeSpec = dispatch time_mono()
+  dispatch checkthat("mono advances", dispatch tonsec(m2) > dispatch tonsec(m1))
+  dispatch checkthat("mono sane", dispatch tonsec(m2) - dispatch tonsec(m1) < 5000000000)
+
+  seal m3: TimeSpec = dispatch time_mono()
+  dispatch checkthat("mono non-negative", dispatch tonsec(m3) > 0)
+
+  -- wall clock vs time(): same source, must agree within one second
+  seal w: TimeSpec = dispatch time_now()
+  seal ep: int = dispatch time_epoch()
+  dispatch checkthat("epoch agrees", w.sec - ep <= 1 and ep - w.sec <= 1)
+
+  -- wall clock advanced across the sleep as well (or at least did not go
+  -- backwards by more than a small adjustment)
+  seal w2: TimeSpec = dispatch time_now()
+  dispatch checkthat("wall advances", w2.sec >= w.sec - 1)
+
+  -- resolution sanity: nanoseconds field in [0, 1e9)
+  dispatch checkthat("nsec range w", w.nsec >= 0 and w.nsec < 1000000000)
+  dispatch checkthat("nsec range m", m3.nsec >= 0 and m3.nsec < 1000000000)
+
+  check ALL {
+    "no failures": failures == 0
+    passed {
+      dispatch report("mono: all ok\n")
+      deliver 0
+    }
+  }
+  deliver 1
+}

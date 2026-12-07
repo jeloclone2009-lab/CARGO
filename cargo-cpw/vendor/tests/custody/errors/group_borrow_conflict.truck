@@ -1,0 +1,24 @@
+import "../../../std/io.truck"
+
+-- E032: 'dispatch ALL' members run on threads, so a transit_mut borrow of a
+-- resource may not overlap another member's borrow of the same resource.
+
+ship setv(need p: transit_mut int, need v: int) -> void {
+  p = v
+  deliver
+}
+
+ship peek(need p: transit int, need out: slice<int>, need slot: int) -> void {
+  out[slot] = p
+  deliver
+}
+
+ship main() -> int {
+  cargo x: int = 1
+  cargo out: slice<int> = make int[1]
+  dispatch ALL {
+    setv(x, 5)
+    peek(x, out, 0)
+  }
+  deliver 0
+}

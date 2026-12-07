@@ -1,0 +1,106 @@
+-- tests/time/names.truck — weekday and month names over a full week and a
+-- full year of months
+import "../../std/io.truck"
+import "../../std/time.truck"
+
+cargo failures: int = 0
+
+ship checkthat(need name: str, need good: bool) -> void {
+  if not good {
+    failures = failures + 1
+    dispatch report("FAIL: ")
+    dispatch report(name)
+    dispatch report("\n")
+  }
+  deliver
+}
+
+ship main() -> int {
+  -- 1970-01-01 is a Thursday; seven consecutive days cycle the names
+  seal days: slice<str> = make str[7]
+  days[0] = "Thursday"
+  days[1] = "Friday"
+  days[2] = "Saturday"
+  days[3] = "Sunday"
+  days[4] = "Monday"
+  days[5] = "Tuesday"
+  days[6] = "Wednesday"
+  cargo i: int = 0
+  until i >= 7 {
+    seal dt: DateTime = dispatch date_utc(i * 86400)
+    dispatch checkthat("weekday", dispatch date_weekday_name(dt) == days[i])
+    dispatch checkthat("weekday num", dt.weekday == (i + 4) % 7)
+    i = i + 1
+  }
+
+  -- the 1st of every month in 2009: months and their weekday numbers.
+  -- 2009 is not a leap year; Jan 1 2009 is a Thursday (weekday 4).
+  seal firsts: slice<int> = make int[12]
+  firsts[0] = 0
+  firsts[1] = 31
+  firsts[2] = 59
+  firsts[3] = 90
+  firsts[4] = 120
+  firsts[5] = 151
+  firsts[6] = 181
+  firsts[7] = 212
+  firsts[8] = 243
+  firsts[9] = 273
+  firsts[10] = 304
+  firsts[11] = 334
+  seal yday: slice<int> = make int[12]
+  yday[0] = 1
+  yday[1] = 32
+  yday[2] = 60
+  yday[3] = 91
+  yday[4] = 121
+  yday[5] = 152
+  yday[6] = 182
+  yday[7] = 213
+  yday[8] = 244
+  yday[9] = 274
+  yday[10] = 305
+  yday[11] = 335
+  seal months: slice<str> = make str[12]
+  months[0] = "January"
+  months[1] = "February"
+  months[2] = "March"
+  months[3] = "April"
+  months[4] = "May"
+  months[5] = "June"
+  months[6] = "July"
+  months[7] = "August"
+  months[8] = "September"
+  months[9] = "October"
+  months[10] = "November"
+  months[11] = "December"
+  i = 0
+  until i >= 12 {
+    seal dt: DateTime = dispatch date_utc((14245 + firsts[i]) * 86400)
+    dispatch checkthat("month name", dispatch date_month_name(dt) == months[i])
+    dispatch checkthat("month num", dt.month == i + 1)
+    dispatch checkthat("yday", dt.yday == yday[i])
+    dispatch checkthat("year 2009", dt.year == 2009)
+    i = i + 1
+  }
+  drop days
+  drop firsts
+  drop yday
+  drop months
+
+  -- empty name for out-of-range input (documented fallback)
+  cargo odd: DateTime = dispatch date_utc(0)
+  odd.weekday = 42
+  dispatch checkthat("weekday fallback", dispatch date_weekday_name(odd) == "")
+  odd.month = 0
+  dispatch checkthat("month fallback", dispatch date_month_name(odd) == "")
+
+  check ALL {
+    "no failures": failures == 0
+    passed {
+      dispatch report("names: all ok\n")
+      deliver 0
+    }
+  }
+  deliver 1
+}

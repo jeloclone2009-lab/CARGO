@@ -1,0 +1,8 @@
+-- E010: function does not deliver on every path
+ship f() -> int {
+  cargo x: int = 1
+}
+
+ship main() -> void {
+  dispatch f()
+}

@@ -1,0 +1,68 @@
+-- std/io.truck — console and file I/O over libc
+import "str.truck"
+
+extern ship write(need fd: int32, need buf: ptr<byte>, need n: int) -> int
+extern ship fopen(need path: ptr<byte>, need mode: ptr<byte>) -> ptr<byte>
+extern ship fclose(need f: ptr<byte>) -> int32
+extern ship fread(need buf: ptr<byte>, need size: int, need n: int, need f: ptr<byte>) -> int
+extern ship fwrite(need buf: ptr<byte>, need size: int, need n: int, need f: ptr<byte>) -> int
+extern ship fseek(need f: ptr<byte>, need off: int, need whence: int32) -> int32
+extern ship ftell(need f: ptr<byte>) -> int
+
+ship report(need s: str) -> void {
+  dispatch write(1i32, s.ptr, s.len)
+  deliver
+}
+
+ship eprint(need s: str) -> void {
+  dispatch write(2i32, s.ptr, s.len)
+  deliver
+}
+
+ship print_int(need n: int) -> void {
+  seal s: str = dispatch str_from_int(n)
+  dispatch report(s)
+  dispatch str_drop(s)
+  deliver
+}
+
+-- Whole file as a new heap string. On failure the result has ptr == nowhere.
+ship read_file(need path: str) -> str {
+  seal cpath: ptr<byte> = dispatch str_to_cstr(path)
+  seal f: ptr<byte> = dispatch fopen(cpath, "rb".ptr)
+  drop cpath
+  check ALL {
+    "f == nowhere": f == nowhere
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  dispatch fseek(f, 0, 2i32)
+  seal size: int = dispatch ftell(f)
+  dispatch fseek(f, 0, 0i32)
+  seal buf: slice<byte> = make byte[size + 1]
+  seal got: int = dispatch fread(buf.ptr, 1, size, f)
+  dispatch fclose(f)
+  deliver str { ptr = buf.ptr, len = got }
+}
+
+-- Returns 0 on success, -1 on failure.
+ship write_file(need path: str, need data: str) -> int {
+  seal cpath: ptr<byte> = dispatch str_to_cstr(path)
+  seal f: ptr<byte> = dispatch fopen(cpath, "wb".ptr)
+  drop cpath
+  check ALL {
+    "f == nowhere": f == nowhere
+    passed {
+      deliver 0 - 1
+    }
+  }
+  check ALL {
+    "data.len > 0": data.len > 0
+    passed {
+      dispatch fwrite(data.ptr, 1, data.len, f)
+    }
+  }
+  dispatch fclose(f)
+  deliver 0
+}

@@ -1,0 +1,5 @@
+-- E025: extern return type not allowed
+extern ship get() -> str
+
+ship main() -> void {
+}

@@ -1,0 +1,355 @@
+-- std/net.truck — TCP sockets over the libc networking API
+--
+-- The transport layer under std/http.truck. Resolves hosts with
+-- getaddrinfo, opens TCP connections, sends/receives. Everything is plain
+-- POSIX sockets: no external libraries, HTTPS goes through std/curl.truck.
+--
+--   seal fd: int = dispatch net_connect("example.com", 80)
+--   dispatch net_send_all(fd, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+--   seal chunk: str = dispatch net_recv_some(fd)   -- one recv, up to 16 KiB
+--   dispatch net_close(fd)
+--
+-- Conventions: net_connect returns the fd, or -1 on failure; net_recv_some
+-- returns "" on EOF/error. The str returned by net_recv_some owns its
+-- buffer (free with str_drop / drop).
+
+import "str.truck"
+
+-- getaddrinfo record: matches the C struct addrinfo on x86-64 exactly
+-- (5 x int32, padded, then 3 pointers)
+record AddrInfo {
+  flags: int32,
+  family: int32,
+  socktype: int32,
+  protocol: int32,
+  addrlen: int32,
+  addr: ptr<byte>,
+  canon: ptr<byte>,
+  next: ptr<AddrInfo>
+}
+
+-- struct timeval (two int64) for socket timeouts
+record TimeVal {
+  sec: int,
+  usec: int
+}
+
+extern ship getaddrinfo(need node: ptr<byte>, need svc: ptr<byte>, need hints: ptr<AddrInfo>, need res: ptr<ptr<AddrInfo>>) -> int32
+extern ship freeaddrinfo(need res: ptr<AddrInfo>) -> void
+extern ship socket(need domain: int32, need ty: int32, need protocol: int32) -> int32
+extern ship connect(need fd: int32, need sa: ptr<byte>, need addrlen: int32) -> int32
+extern ship close(need fd: int32) -> int32
+extern ship send(need fd: int32, need buf: ptr<byte>, need n: int, need flags: int32) -> int
+extern ship recv(need fd: int32, need buf: ptr<byte>, need n: int, need flags: int32) -> int
+extern ship setsockopt(need fd: int32, need level: int32, need optname: int32, need optval: ptr<TimeVal>, need optlen: int32) -> int32
+
+seal AF_INET: int32 = 2i32
+seal SOCK_STREAM: int32 = 1i32
+seal SOL_SOCKET: int32 = 1i32
+seal SO_RCVTIMEO: int32 = 20i32
+seal SO_SNDTIMEO: int32 = 21i32
+
+seal NET_RECV_MAX: int = 16384
+
+-- Resolve host:port and return the first AF_INET + SOCK_STREAM result
+-- (nowhere when resolution fails or nothing usable is returned). Free the
+-- result with freeaddrinfo when done.
+ship net_resolve(need host: str, need port: int) -> ptr<AddrInfo> {
+  seal ch: ptr<byte> = dispatch str_to_cstr(host)
+  seal ps: str = dispatch str_from_int(port)
+  seal cs: ptr<byte> = dispatch str_to_cstr(ps)
+  dispatch str_drop(ps)
+  cargo res: ptr<AddrInfo> = nowhere
+  seal rc: int32 = dispatch getaddrinfo(ch, cs, nowhere, addr res)
+  drop ch
+  drop cs
+  check ALL {
+    "resolution failed": rc != 0i32
+    passed {
+      deliver nowhere
+    }
+  }
+  deliver res
+}
+
+-- Connect to host:port over TCP. Returns the socket fd, or -1 on failure.
+-- Walks every resolved address until one connects.
+ship net_connect(need host: str, need port: int) -> int {
+  seal res: ptr<AddrInfo> = dispatch net_resolve(host, port)
+  check ALL {
+    "resolve failed": res == nowhere
+    passed {
+      deliver 0 - 1
+    }
+  }
+  cargo fd: int = 0 - 1
+  cargo cur: ptr<AddrInfo> = res
+  cargo done: int = 0
+  until done == 1 {
+    check ALL {
+      "wants inet stream": cur^.family == AF_INET
+      passed {
+        check ALL {
+          "wants stream": cur^.socktype == SOCK_STREAM
+          passed {
+            seal sfd: int32 = dispatch socket(AF_INET, SOCK_STREAM, 0i32)
+            check ALL {
+              "socket failed": sfd < 0i32
+              passed {
+                cur = cur^.next
+              }
+              failed {
+                seal crc: int32 = dispatch connect(sfd, cur^.addr, cur^.addrlen)
+                check ALL {
+                  "connected": crc == 0i32
+                  passed {
+                    fd = convert int(sfd)
+                    done = 1
+                  }
+                  failed {
+                    dispatch close(sfd)
+                  }
+                }
+                check ALL {
+                  "still trying": done == 0
+                  passed {
+                    cur = cur^.next
+                  }
+                }
+              }
+            }
+          }
+          failed {
+            cur = cur^.next
+          }
+        }
+      }
+      failed {
+        cur = cur^.next
+      }
+    }
+    check ALL {
+      "list exhausted": cur == nowhere
+      passed {
+        done = 1
+      }
+    }
+  }
+  dispatch freeaddrinfo(res)
+  deliver fd
+}
+
+-- Set the receive/send timeout of an open socket in seconds.
+ship net_set_timeout(need fd: int, need secs: int) -> void {
+  cargo tv: TimeVal = TimeVal { sec = secs, usec = 0 }
+  dispatch setsockopt(convert int32(fd), SOL_SOCKET, SO_RCVTIMEO, addr tv, 16i32)
+  dispatch setsockopt(convert int32(fd), SOL_SOCKET, SO_SNDTIMEO, addr tv, 16i32)
+  deliver
+}
+
+-- Send the whole str; returns 0 on success, -1 when the peer is gone.
+ship net_send_all(need fd: int, need data: str) -> int {
+  cargo off: int = 0
+  until off >= data.len {
+    seal n: int = dispatch send(convert int32(fd), addr data.ptr[off], data.len - off, 0i32)
+    check ALL {
+      "send failed": n <= 0
+      passed {
+        deliver 0 - 1
+      }
+    }
+    off = off + n
+  }
+  deliver 0
+}
+
+-- One recv of up to 16 KiB. "" on EOF or error. The returned str owns its
+-- buffer; release it with str_drop.
+ship net_recv_some(need fd: int) -> str {
+  seal buf: slice<byte> = make byte[NET_RECV_MAX]
+  seal p: ptr<byte> = buf.ptr
+  seal n: int = dispatch recv(convert int32(fd), p, NET_RECV_MAX, 0i32)
+  check ALL {
+    "eof or error": n <= 0
+    passed {
+      drop buf
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  deliver str { ptr = p, len = n }
+}
+
+-- Close a socket fd.
+ship net_close(need fd: int) -> void {
+  dispatch close(convert int32(fd))
+  deliver
+}
+
+-- ---------------------------------------------------------------- shared HTTP types
+
+-- A parsed HTTP response, shared by std/http.truck (plain HTTP over
+-- sockets) and std/curl.truck (HTTPS over libcurl).
+record HttpResp {
+  status: int,
+  status_text: str,
+  headers: str,
+  body: str,
+  via: str
+}
+
+-- Heap copy of a str (owned by the caller; free with str_drop).
+ship net_str_clone(need s: str) -> str {
+  check ALL {
+    "empty": s.len == 0
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  seal out: slice<byte> = make byte[s.len]
+  seal p: ptr<byte> = out.ptr
+  check ALL {
+    "copy": s.len > 0
+    passed {
+      dispatch memcpy(p, s.ptr, s.len)
+    }
+  }
+  deliver str { ptr = p, len = s.len }
+}
+
+-- Release the owned strings of a response record (safe to call on any
+-- HttpResp: every field is a heap copy or nowhere).
+ship net_resp_drop(need r: HttpResp) -> void {
+  dispatch str_drop(r.status_text)
+  dispatch str_drop(r.headers)
+  dispatch str_drop(r.body)
+  dispatch str_drop(r.via)
+  deliver
+}
+
+-- ASCII case-insensitive equality (a-z only).
+ship ci_eq(need a: str, need b: str) -> bool {
+  check ALL {
+    "length differs": a.len != b.len
+    passed {
+      deliver false
+    }
+  }
+  cargo i: int = 0
+  until i >= a.len {
+    cargo ca: int = convert int(a.ptr[i])
+    cargo cb: int = convert int(b.ptr[i])
+    check ALL {
+      "a is uppercase": ca >= 65 and ca <= 90
+      passed {
+        ca = ca + 32
+      }
+    }
+    check ALL {
+      "b is uppercase": cb >= 65 and cb <= 90
+      passed {
+        cb = cb + 32
+      }
+    }
+    check ALL {
+      "byte differs": ca != cb
+      passed {
+        deliver false
+      }
+    }
+    i = i + 1
+  }
+  deliver true
+}
+
+-- ASCII lowercase of a str.
+ship ci_lower(need s: str) -> str {
+  seal out: slice<byte> = make byte[s.len]
+  cargo i: int = 0
+  until i >= s.len {
+    cargo c: int = convert int(s.ptr[i])
+    check ALL {
+      "uppercase": c >= 65 and c <= 90
+      passed {
+        c = c + 32
+      }
+    }
+    out[i] = convert byte(c)
+    i = i + 1
+  }
+  deliver str { ptr = out.ptr, len = s.len }
+}
+
+-- Value of one "Name: value" header line ("" when the line is not the
+-- wanted header). Case-insensitive name, trimmed value, owned copy.
+ship resp_header_line(need line: str, need name: str) -> str {
+  seal colon: int = dispatch str_find(line, ":")
+  check ALL {
+    "line has a colon": colon <= 0
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  seal key: str = dispatch str_slice(line, 0, colon)
+  check ALL {
+    "key differs": dispatch ci_eq(key, name) == false
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  cargo vstart: int = colon + 1
+  cargo vend: int = line.len
+  until (not (vstart < vend and (convert int(line.ptr[vstart]) == 32 or convert int(line.ptr[vstart]) == 13))) {
+    vstart = vstart + 1
+  }
+  until (not (vend > vstart and (convert int(line.ptr[vend - 1]) == 32 or convert int(line.ptr[vend - 1]) == 13))) {
+    vend = vend - 1
+  }
+  deliver dispatch net_str_clone(dispatch str_slice(line, vstart, vend))
+}
+
+-- First value of header `name` from a response ("" when absent). `name`
+-- matching is case-insensitive; the value has surrounding spaces trimmed.
+-- The result is an owned copy: release it with str_drop.
+ship resp_header(need r: HttpResp, need name: str) -> str {
+  cargo pos: int = 0
+  cargo going: int = 1
+  until going == 0 {
+    seal eol: int = dispatch str_find(dispatch str_slice(r.headers, pos, r.headers.len), "\n")
+    check ALL {
+      "last header line": eol < 0
+      passed {
+        seal line: str = dispatch str_slice(r.headers, pos, r.headers.len)
+        check ALL {
+          "last line empty": line.len == 0
+          failed {
+            seal v: str = dispatch resp_header_line(line, name)
+            check ALL {
+              "found in last line": v.len > 0
+              passed {
+                deliver v
+              }
+            }
+            dispatch str_drop(v)
+          }
+        }
+        going = 0
+      }
+    }
+    check ALL {
+      "more header lines": eol >= 0
+      passed {
+        seal line: str = dispatch str_slice(r.headers, pos, pos + eol)
+        seal v: str = dispatch resp_header_line(line, name)
+        check ALL {
+          "found": v.len > 0
+          passed {
+            deliver v
+          }
+        }
+        dispatch str_drop(v)
+        pos = pos + eol + 1
+      }
+    }
+  }
+  deliver str { ptr = nowhere, len = 0 }
+}

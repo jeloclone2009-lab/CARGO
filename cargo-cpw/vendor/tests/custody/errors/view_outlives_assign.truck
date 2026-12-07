@@ -1,0 +1,11 @@
+import "../../../std/io.truck"
+
+-- E031: the destination was declared before the owner, so the owner's
+-- automatic disposal would leave 'out' pointing at freed storage.
+
+ship main() -> int {
+  cargo out: str = str { ptr = nowhere, len = 0 }
+  cargo b: slice<byte> = make byte[8]
+  out = str { ptr = b.ptr, len = b.len }
+  deliver 0
+}

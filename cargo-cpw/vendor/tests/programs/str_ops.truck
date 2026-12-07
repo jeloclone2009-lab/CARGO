@@ -1,0 +1,38 @@
+-- tests/programs/str_ops.truck — str equality, fields, std helpers
+import "../../std/io.truck"
+import "../../std/str.truck"
+
+ship main() -> int {
+  if "hello" == "hello" {
+    dispatch report("eq1\n")
+  }
+  if "hello" != "world" {
+    dispatch report("ne1\n")
+  }
+  if "" == "" {
+    dispatch report("eq empty\n")
+  }
+  if "a" != "ab" {
+    dispatch report("prefix\n")
+  }
+  if "ab" != "a\nb" {
+    dispatch report("newline\n")
+  }
+  cargo s: str = dispatch str_concat("foo", "bar")
+  dispatch report(s)
+  dispatch report("\n")
+  dispatch print_int(s.len)
+  dispatch report("\n")
+  dispatch report(dispatch str_slice(s, 1, 4))
+  dispatch report("\n")
+  dispatch report(dispatch str_from_int(12345))
+  dispatch report("\n")
+  cargo p: int = dispatch str_find(s, "ob")
+  dispatch print_int(p)
+  dispatch report("\n")
+  if dispatch str_eq(s, "foobar") {
+    dispatch report("streq\n")
+  }
+  dispatch str_drop(s)
+  deliver 0
+}

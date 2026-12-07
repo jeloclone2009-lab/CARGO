@@ -1,0 +1,5 @@
+ship main() -> int {
+  repeat "x" {
+  }
+  deliver 0
+}

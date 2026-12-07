@@ -1,0 +1,7 @@
+-- E036: no partial ownership transfer out of a manifest
+ship main() -> void {
+  manifest m {
+    cargo data: slice<int> = make int[2]
+  }
+  m.data = make int[4]
+}

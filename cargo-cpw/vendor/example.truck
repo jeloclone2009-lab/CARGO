@@ -1,0 +1,91 @@
+-- Logistics canonical example (+ exit code from main)
+record Shipment {
+  label: str,
+  weight: int,
+  origin: str,
+  fragile: bool
+}
+
+record Route {
+  from: str,
+  to: str,
+  distance: int
+}
+
+ship shipping_cost(need s: Shipment) -> int {
+  seal base: int = 50
+  seal per_kg: int = 3
+  cargo total: int = base + s.weight * per_kg
+  check ALL {
+    "s.fragile": s.fragile
+    passed {
+      total = total + 25
+    }
+  }
+  deliver total
+}
+
+ship is_heavy(need s: Shipment) -> bool {
+  check ALL {
+    "s.weight > 20": s.weight > 20
+    passed {
+      deliver true
+    }
+  }
+  deliver false
+}
+
+ship describe(need s: Shipment, need r: Route) -> str {
+  seal tag: str = s.label
+  deliver tag
+}
+
+ship log(need msg: str) -> void {
+  deliver
+}
+
+ship bump(need n: int, want by: int = 2) -> int {
+  deliver n + by
+}
+
+ship main() -> int {
+  seal box: Shipment = Shipment {
+    label = "Box-A17",
+    weight = 24,
+    origin = "Manila",
+    fragile = true
+  }
+
+  seal path: Route = Route {
+    from = "Manila",
+    to = "Cebu",
+    distance = 570
+  }
+
+  seal cost: int = dispatch shipping_cost(box)
+  seal heavy: bool = dispatch is_heavy(box)
+  seal info: str = dispatch describe(box, path)
+
+  check ALL {
+    "heavy": heavy
+    passed {
+      cargo note: str = "heavy cargo"
+      dispatch log(note)
+    }
+  }
+
+  cargo count: int = 0
+  cycle {
+    check ALL {
+      "count >= 3": count >= 3
+      passed {
+        abort
+      }
+    }
+    count = count + 1
+  }
+
+  seal b2: int = dispatch bump(count)
+  -- cost = 50 + 72 + 25 = 147 ; count = 3 ; bump = 5 ; exit code = 147 + 5 = 152
+  deliver cost + b2
+}

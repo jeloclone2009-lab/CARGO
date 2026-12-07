@@ -1,0 +1,50 @@
+-- bench/matmul_f32.truck — 192x192 float32 matrix multiply, 2 passes:
+-- numerical throughput with the blocked kernel shape (roadmap §20.1)
+-- Expected: "matmul_f32 sum <int>" (identical sequential f32 in all twins)
+import "../std/io.truck"
+
+seal M: int = 192
+
+ship main() -> int {
+  cargo a: slice<float32> = make float32[M * M]
+  cargo b: slice<float32> = make float32[M * M]
+  cargo c: slice<float32> = make float32[M * M]
+  cargo i: int = 0
+  until i >= M * M {
+    a[i] = convert float32(i % 13) * 8.0
+    b[i] = convert float32(i % 7) * 8.0
+    c[i] = 0.0
+    i = i + 1
+  }
+  cargo p: int = 0
+  until p >= 2 {
+    cargo ii: int = 0
+    until ii >= M {
+      cargo kk: int = 0
+      until kk >= M {
+        seal aik: float32 = a[ii * M + kk]
+        cargo j: int = 0
+        until j >= M {
+          c[ii * M + j] = c[ii * M + j] + aik * b[kk * M + j]
+          j = j + 1
+        }
+        kk = kk + 1
+      }
+      ii = ii + 1
+    }
+    p = p + 1
+  }
+  cargo sum: int = 0
+  cargo k: int = 0
+  until k >= M * M {
+    sum = sum + convert int(c[k])
+    k = k + 1
+  }
+  dispatch report("matmul_f32 sum ")
+  dispatch print_int(sum)
+  dispatch report("\n")
+  drop a
+  drop b
+  drop c
+  deliver 0
+}

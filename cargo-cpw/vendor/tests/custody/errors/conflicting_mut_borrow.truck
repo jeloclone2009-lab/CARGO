@@ -1,0 +1,15 @@
+import "../../../std/io.truck"
+
+-- E032: a transit_mut borrow must be exclusive - two mutable borrows of the
+-- same resource in one call conflict.
+
+ship add(need a: transit_mut int, need b: transit_mut int) -> void {
+  a = a + b
+  deliver
+}
+
+ship main() -> int {
+  cargo x: int = 1
+  dispatch add(x, x)
+  deliver 0
+}

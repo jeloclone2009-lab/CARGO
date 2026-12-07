@@ -1,0 +1,335 @@
+-- demo_sdl.truck — SDL2 starfield demo with headless pixel verification
+--
+-- Windowed run: animated starfield + bouncing cargo pod, ESC or close quits.
+-- Headless run (SDL_VIDEODRIVER=dummy): same render loop, then the last
+-- frame is read back through SDL_RenderReadPixels, verified against three
+-- probe squares (red / green / background), and written as a P6 PPM.
+--
+--   ./demo_sdl [out.ppm]
+--
+-- Exit 0 + "sdl demo ok ..." on success; aborts with a diagnostic on any
+-- pixel mismatch. Works under any driver because the byte order of the
+-- frame is inferred from the probe squares at runtime.
+
+import "std/io.truck"
+import "std/buf.truck"
+import "std/sdl2.truck"
+import "std/sys.truck"
+
+seal W: int = 640
+seal H: int = 480
+seal FRAMES: int = 90
+
+seal COL_BG_R: int = 20
+seal COL_BG_G: int = 24
+seal COL_BG_B: int = 46
+
+-- LCG state for deterministic star placement
+ship lcg_next(need s: ptr<int>) -> int {
+  s[0] = s[0] * 1103515245 + 12345
+  deliver s[0]
+}
+
+-- normalize an int to 0..m-1 (handles negative wrap)
+ship wrap(need v: int, need m: int) -> int {
+  cargo x: int = v % m
+  check ALL {
+    "x < 0": x < 0
+    passed {
+      x = x + m
+    }
+  }
+  deliver x
+}
+
+-- index of the byte holding the given value among the 4 bytes of a pixel;
+-- -1 when absent
+ship byte_index_of(need buf: ptr<byte>, need at: int, need v: int) -> int {
+  cargo i: int = 0
+  until i >= 4 {
+    check ALL {
+      "match": convert int(buf[at + i]) == v
+      passed {
+        deliver i
+      }
+    }
+    i = i + 1
+  }
+  deliver convert int(-1)
+}
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  seal rc: int32 = dispatch sdl_init(SDL_INIT_VIDEO + SDL_INIT_EVENTS)
+  check ALL {
+    "sdl_init": convert int(rc) == 0
+    failed {
+      dispatch eprint("sdl_init failed: ")
+      dispatch eprint(dispatch sdl_error())
+      dispatch eprint("\n")
+      deliver 1
+    }
+  }
+  cargo ctx: SdlWin = dispatch sdl_open("logistics sdl demo", W, H)
+  check ALL {
+    "window": ctx.win != nowhere
+    failed {
+      dispatch eprint("SDL_CreateWindow failed: ")
+      dispatch eprint(dispatch sdl_error())
+      dispatch eprint("\n")
+      deliver 1
+    }
+  }
+  seal rrc: int32 = dispatch sdl_renderer(addr ctx, 0)
+  check ALL {
+    "renderer": convert int(rrc) == 0
+    failed {
+      dispatch eprint("SDL_CreateRenderer failed: ")
+      dispatch eprint(dispatch sdl_error())
+      dispatch eprint("\n")
+      deliver 1
+    }
+  }
+
+  seal driver: str = dispatch sdl_video_driver()
+  cargo dummy: int = 0
+  check ALL {
+    "dummy driver": dispatch sdl_video_driver() == "dummy"
+    passed {
+      dummy = 1
+    }
+  }
+
+  -- star state: 48 stars, x/y/v (parallel arrays via ints)
+  cargo s1: int = 42
+  cargo star_x: slice<int> = make int[48]
+  cargo star_y: slice<int> = make int[48]
+  cargo star_v: slice<int> = make int[48]
+  cargo i: int = 0
+  until i >= 48 {
+    star_x[i] = 50 + dispatch wrap(dispatch lcg_next(addr s1) / 4, W - 100)
+    star_y[i] = dispatch wrap(dispatch lcg_next(addr s1) / 4, H)
+    star_v[i] = 1 + dispatch wrap(dispatch lcg_next(addr s1) / 4, 4)
+    i = i + 1
+  }
+
+  -- bouncing pod state (kept clear of the probe squares and the corners)
+  cargo bx: int = 60
+  cargo by: int = 120
+  cargo bvx: int = 7
+  cargo bvy: int = 5
+
+  cargo frame: int = 0
+  until frame >= FRAMES {
+    dispatch sdl_color(ctx, COL_BG_R, COL_BG_G, COL_BG_B)
+    dispatch sdl_clear(ctx)
+
+    -- stars
+    dispatch sdl_color(ctx, 226, 230, 244)
+    i = 0
+    until i >= 48 {
+      dispatch sdl_pixel(ctx, star_x[i], star_y[i])
+      star_y[i] = star_y[i] + star_v[i]
+      check ALL {
+        "star fell off": star_y[i] >= H
+        passed {
+          star_y[i] = 0
+        }
+      }
+      i = i + 1
+    }
+
+    -- bouncing pod
+    dispatch sdl_color(ctx, 255, 140, 60)
+    dispatch sdl_fill(ctx, bx, by, 48, 48)
+    bx = bx + bvx
+    by = by + bvy
+    check ALL {
+      "pod hit left or right": bx < 30 or bx > W - 30 - 48
+      passed {
+        bvx = 0 - bvx
+        bx = bx + bvx * 2
+      }
+    }
+    check ALL {
+      "pod hit top or bottom": by < 100 or by > 380 - 48
+      passed {
+        bvy = 0 - bvy
+        by = by + bvy * 2
+      }
+    }
+
+    -- probe squares (drawn last so nothing overpaints them)
+    dispatch sdl_color(ctx, 255, 0, 0)
+    dispatch sdl_fill(ctx, 300, 220, 40, 40)
+    dispatch sdl_color(ctx, 0, 255, 0)
+    dispatch sdl_fill(ctx, 400, 300, 40, 40)
+
+    dispatch sdl_present(ctx)
+
+    -- windowed niceties: quit on close button / ESC, ~60 fps
+    check ALL {
+      "quit requested": dispatch sdl_quit_requested()
+      passed {
+        frame = FRAMES
+      }
+    }
+    check ALL {
+      "esc held": dispatch sdl_key_down(SDL_SCANCODE_ESCAPE)
+      passed {
+        frame = FRAMES
+      }
+    }
+    check ALL {
+      "sleep between frames": dummy == 0
+      passed {
+        dispatch sdl_delay(16)
+      }
+    }
+    frame = frame + 1
+  }
+
+  -- read the last frame back and verify the probes
+  seal fmt: int32 = dispatch SDL_GetWindowPixelFormat(ctx.win)
+  cargo buf: slice<byte> = make byte[W * 4 * H]
+  cargo probe: SdlRect = SdlRect { x = convert int32(0), y = convert int32(0), w = convert int32(W), h = convert int32(H) }
+  seal prc: int32 = dispatch SDL_RenderReadPixels(ctx.ren, addr probe, fmt, buf.ptr, convert int32(W * 4))
+  check ALL {
+    "readpixels": convert int(prc) == 0
+    failed {
+      dispatch eprint("SDL_RenderReadPixels failed: ")
+      dispatch eprint(dispatch sdl_error())
+      dispatch eprint("\n")
+      deliver 1
+    }
+  }
+
+  seal at_red: int = 240 * (W * 4) + 320 * 4
+  seal at_green: int = 320 * (W * 4) + 420 * 4
+  seal at_bg: int = 5 * (W * 4) + 5 * 4
+
+  seal ri: int = dispatch byte_index_of(buf.ptr, at_red, 255)
+  seal gi: int = dispatch byte_index_of(buf.ptr, at_green, 255)
+  check ALL {
+    "red probe found": ri >= 0
+    failed {
+      dispatch eprint("red probe square missing from readback\n")
+      deliver 1
+    }
+  }
+  check ALL {
+    "green probe found": gi >= 0
+    failed {
+      dispatch eprint("green probe square missing from readback\n")
+      deliver 1
+    }
+  }
+  check ALL {
+    "channels distinct": ri != gi
+    failed {
+      dispatch eprint("probe channels overlap; format assumption broken\n")
+      deliver 1
+    }
+  }
+
+  -- background check: the two remaining channel bytes must be the bg color
+  seal bg_sample_r: int = convert int(buf[at_bg + ri])
+  seal bg_sample_g: int = convert int(buf[at_bg + gi])
+  cargo bg_other: int = convert int(-1)
+  cargo k: int = 0
+  until k >= 4 {
+    check ALL {
+      "not a probe channel": k != ri
+      passed {
+        check ALL {
+          "not green channel": k != gi
+          passed {
+            seal v: int = convert int(buf[at_bg + k])
+            check ALL {
+              "is the blue byte": v == COL_BG_B
+              passed {
+                bg_other = k
+              }
+            }
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  check ALL {
+    "bg red": bg_sample_r == COL_BG_R
+    failed {
+      dispatch eprint("background red channel wrong\n")
+      deliver 1
+    }
+  }
+  check ALL {
+    "bg green": bg_sample_g == COL_BG_G
+    failed {
+      dispatch eprint("background green channel wrong\n")
+      deliver 1
+    }
+  }
+  check ALL {
+    "bg blue byte located": bg_other >= 0
+    failed {
+      dispatch eprint("background blue byte not located\n")
+      deliver 1
+    }
+  }
+
+  -- write the last frame as a P6 PPM
+  cargo outpath: str = "sdl_demo.ppm"
+  seal arg1: str = dispatch arg(argc, argv, 1)
+  check ALL {
+    "custom output path": arg1.len > 0
+    passed {
+      outpath = arg1
+    }
+  }
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr b, "P6\n")
+  dispatch buf_push_int(addr b, W)
+  dispatch buf_push_byte(addr b, convert byte(10))
+  dispatch buf_push_int(addr b, H)
+  dispatch buf_push_byte(addr b, convert byte(10))
+  dispatch buf_push_str(addr b, "255\n")
+  cargo y: int = 0
+  until y >= H {
+    cargo x: int = 0
+    until x >= W {
+      seal at: int = y * (W * 4) + x * 4
+      dispatch buf_push_byte(addr b, buf.ptr[at + ri])
+      dispatch buf_push_byte(addr b, buf.ptr[at + gi])
+      dispatch buf_push_byte(addr b, buf.ptr[at + bg_other])
+      x = x + 1
+    }
+    y = y + 1
+  }
+  seal ppm: str = dispatch buf_finish(addr b)
+  seal wr: int = dispatch write_file(outpath, ppm)
+  dispatch str_drop(ppm)
+  check ALL {
+    "ppm written": wr == 0
+    failed {
+      dispatch eprint("writing the ppm failed\n")
+      deliver 1
+    }
+  }
+
+  dispatch report("sdl demo ok driver=")
+  dispatch report(dispatch sdl_video_driver())
+  dispatch report(" frames=")
+  dispatch print_int(FRAMES)
+  dispatch report(" probes=red,green,bg ppm=")
+  dispatch report(outpath)
+  dispatch report("\n")
+
+  drop buf
+  drop star_x
+  drop star_y
+  drop star_v
+  dispatch sdl_close(ctx)
+  dispatch sdl_quit()
+  deliver 0
+}

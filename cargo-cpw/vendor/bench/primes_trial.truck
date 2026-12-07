@@ -1,0 +1,58 @@
+-- bench/primes_trial.truck — count primes below 2,000,000 by trial division
+--
+--   ./truck2 bench/primes_trial.truck -o bench/primes_trial_truck
+--
+-- Expected output: "primes below 2000000 (trial): 148933" (pi(2e6)).
+import "../std/io.truck"
+
+seal LIMIT: int = 2000000
+
+ship is_prime(need n: int) -> bool {
+  check ALL {
+    "n < 2": n < 2
+    passed {
+      deliver false
+    }
+  }
+  check ALL {
+    "n < 4": n < 4
+    passed {
+      deliver true
+    }
+  }
+  check ALL {
+    "n % 2 == 0": n % 2 == 0
+    passed {
+      deliver false
+    }
+  }
+  cargo d: int = 3
+  until d * d > n {
+    check ALL {
+      "n % d == 0": n % d == 0
+      passed {
+        deliver false
+      }
+    }
+    d = d + 2
+  }
+  deliver true
+}
+
+ship main() -> void {
+  cargo count: int = 0
+  cargo n: int = 2
+  until n >= LIMIT {
+    check ALL {
+      "dispatch is_prime(n)": dispatch is_prime(n)
+      passed {
+        count = count + 1
+      }
+    }
+    n = n + 1
+  }
+  dispatch report("primes below 2000000 (trial): ")
+  dispatch print_int(count)
+  dispatch report("\n")
+  deliver
+}

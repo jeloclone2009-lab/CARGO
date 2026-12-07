@@ -1,0 +1,457 @@
+-- std/time.truck — clocks, calendar dates, timers and sleep over libc
+--
+-- Pure Logistics over libc externs (no external libraries, no timezone
+-- data of its own — TZ rules come from libc). See "Features to
+-- implement/time.MD" for the spec, ABI contracts and the test plan.
+--
+--   seal t: Timer = dispatch timer_start()
+--   ...work...
+--   seal ms: int = dispatch timer_ms(t)
+--   seal dt: DateTime = dispatch date_now_utc()
+--   seal stamp: str = dispatch date_iso(dt)     -- "2026-12-05 14:30:00"
+--   dispatch str_drop(stamp)
+--   dispatch sleep_ms(250)
+--
+-- Conventions:
+--   time_*   — clock reads (wall clock, monotonic) and the epoch counter
+--   timer_*  — elapsed-time measurement around a monotonic start point
+--   sleep_*  — pause the calling thread
+--   date_*   — calendar conversion, name lookup and formatting
+--   DateTime/TimeSpec/Timer are plain value records: nothing to release.
+--   Formatting ships (date_iso / date_iso_utc / date_http) return owned
+--   strings — release them with str_drop. The name-lookup ships
+--   (date_weekday_name / date_month_name) return static views — do NOT
+--   str_drop those.
+--
+-- Timescale notes: POSIX time (like libc) — every day is exactly 86400
+-- seconds, leap seconds are not representable. date_utc/date_local accept
+-- any epoch second; date_days/date_epoch are correct for years before
+-- 1970 as well (era arithmetic keeps every division non-negative).
+
+import "str.truck"
+import "buf.truck"
+
+-- struct timespec on x86-64/aarch64 Linux: two int64
+record TimeSpec {
+  sec: int,
+  nsec: int
+}
+
+-- struct tm on glibc: nine int32 fields, padded to 8, then int64 tm_gmtoff
+-- and ptr tm_zone (56 bytes; LLVM's natural layout matches exactly)
+record Tm {
+  sec: int32,
+  min: int32,
+  hour: int32,
+  mday: int32,
+  mon: int32,
+  year: int32,
+  wday: int32,
+  yday: int32,
+  isdst: int32,
+  gmtoff: int,
+  zone: ptr<byte>
+}
+
+-- Broken-down calendar time in friendly units: month 1..12, day 1..31,
+-- weekday 0=Sunday..6=Saturday, yday 1..366, gmtoff in seconds east of UTC
+record DateTime {
+  year: int,
+  month: int,
+  day: int,
+  hour: int,
+  minute: int,
+  second: int,
+  nsec: int,
+  weekday: int,
+  yday: int,
+  gmtoff: int
+}
+
+-- Elapsed-time measurement: a monotonic start point
+record Timer {
+  start: TimeSpec
+}
+
+extern ship clock_gettime(need clk: int32, need ts: ptr<TimeSpec>) -> int32
+extern ship time(need t: ptr<int>) -> int
+extern ship gmtime_r(need t: ptr<int>, need out: ptr<Tm>) -> ptr<Tm>
+extern ship localtime_r(need t: ptr<int>, need out: ptr<Tm>) -> ptr<Tm>
+extern ship nanosleep(need req: ptr<TimeSpec>, need rem: ptr<TimeSpec>) -> int32
+extern ship tzset() -> void
+
+seal CLOCK_REALTIME: int32 = 0i32
+seal CLOCK_MONOTONIC: int32 = 1i32
+
+-- ------------------------------------------------------------------ clocks
+
+-- Wall-clock reading (follows the system clock; use for timestamps).
+-- On clock_gettime failure the result is {0, 0}.
+ship time_now() -> TimeSpec {
+  cargo ts: ptr<TimeSpec> = make TimeSpec
+  dispatch clock_gettime(CLOCK_REALTIME, ts)
+  seal out: TimeSpec = ts^
+  drop ts
+  deliver out
+}
+
+-- Monotonic reading (never goes backwards, unaffected by date changes;
+-- use for measuring durations).
+ship time_mono() -> TimeSpec {
+  cargo ts: ptr<TimeSpec> = make TimeSpec
+  dispatch clock_gettime(CLOCK_MONOTONIC, ts)
+  seal out: TimeSpec = ts^
+  drop ts
+  deliver out
+}
+
+-- Whole seconds since 1970-01-01 UTC.
+ship time_epoch() -> int {
+  deliver dispatch time(nowhere)
+}
+
+-- ------------------------------------------------------------------ timers
+
+-- Start a timer (captures the monotonic clock).
+ship timer_start() -> Timer {
+  deliver Timer { start = dispatch time_mono() }
+}
+
+-- Elapsed nanoseconds since the timer started (monotonic, so never
+-- negative while the timer is read before it is restarted).
+ship timer_ns(need t: Timer) -> int {
+  seal now: TimeSpec = dispatch time_mono()
+  deliver (now.sec - t.start.sec) * 1000000000 + (now.nsec - t.start.nsec)
+}
+
+ship timer_us(need t: Timer) -> int {
+  deliver dispatch timer_ns(t) / 1000
+}
+
+ship timer_ms(need t: Timer) -> int {
+  deliver dispatch timer_ns(t) / 1000000
+}
+
+-- Elapsed seconds with fraction (e.g. 0.25).
+ship timer_secs(need t: Timer) -> float {
+  deliver convert float(dispatch timer_ns(t)) / 1000000000.0
+}
+
+-- ------------------------------------------------------------------- sleep
+
+-- Pause the calling thread for ms milliseconds. Negative values return
+-- immediately (they encode as a negative timespec, which nanosleep
+-- rejects with EINVAL). Signal interruption ends the sleep early.
+ship sleep_ms(need ms: int) -> void {
+  cargo req: ptr<TimeSpec> = make TimeSpec
+  cargo rem: ptr<TimeSpec> = make TimeSpec
+  req^.sec = ms / 1000
+  req^.nsec = (ms % 1000) * 1000000
+  dispatch nanosleep(req, rem)
+  drop rem
+  drop req
+  deliver
+}
+
+-- Pause the calling thread for ns nanoseconds (same notes as sleep_ms).
+ship sleep_ns(need ns: int) -> void {
+  cargo req: ptr<TimeSpec> = make TimeSpec
+  cargo rem: ptr<TimeSpec> = make TimeSpec
+  req^.sec = ns / 1000000000
+  req^.nsec = ns % 1000000000
+  dispatch nanosleep(req, rem)
+  drop rem
+  drop req
+  deliver
+}
+
+-- ---------------------------------------------------------------- calendar
+
+-- Friendly DateTime from a glibc Tm plus sub-second precision.
+ship dt_from_tm(need tm: Tm, want nsec: int = 0) -> DateTime {
+  deliver DateTime {
+    year = convert int(tm.year) + 1900,
+    month = convert int(tm.mon) + 1,
+    day = convert int(tm.mday),
+    hour = convert int(tm.hour),
+    minute = convert int(tm.min),
+    second = convert int(tm.sec),
+    nsec = nsec,
+    weekday = convert int(tm.wday),
+    yday = convert int(tm.yday) + 1,
+    gmtoff = tm.gmtoff
+  }
+}
+
+-- Calendar date/time (UTC) for epoch_sec seconds since the epoch.
+ship date_utc(need epoch_sec: int, want nsec: int = 0) -> DateTime {
+  cargo tp: ptr<int> = make int
+  cargo tm: ptr<Tm> = make Tm
+  tp^ = epoch_sec
+  dispatch gmtime_r(tp, tm)
+  seal dt: DateTime = dispatch dt_from_tm(tm^, nsec)
+  drop tm
+  drop tp
+  deliver dt
+}
+
+-- Calendar date/time in the process timezone (TZ; libc rules, DST
+-- included). tzset() is called explicitly because localtime_r need not.
+ship date_local(need epoch_sec: int, want nsec: int = 0) -> DateTime {
+  dispatch tzset()
+  cargo tp: ptr<int> = make int
+  cargo tm: ptr<Tm> = make Tm
+  tp^ = epoch_sec
+  dispatch localtime_r(tp, tm)
+  seal dt: DateTime = dispatch dt_from_tm(tm^, nsec)
+  drop tm
+  drop tp
+  deliver dt
+}
+
+ship date_now_utc() -> DateTime {
+  seal now: TimeSpec = dispatch time_now()
+  deliver dispatch date_utc(now.sec, now.nsec)
+}
+
+ship date_now_local() -> DateTime {
+  seal now: TimeSpec = dispatch time_now()
+  deliver dispatch date_local(now.sec, now.nsec)
+}
+
+-- Days since 1970-01-01 from a calendar date (Howard Hinnant's
+-- days_from_civil). Works for every year: negative years make the era
+-- term (y - 399) / 400, and every remaining division happens on
+-- non-negative operands, so C truncation toward zero is safe.
+ship date_days(need year: int, need month: int, need day: int) -> int {
+  cargo y: int = year
+  cargo m: int = month
+  check ALL {
+    "m <= 2": m <= 2
+    passed {
+      y = y - 1
+      m = m + 12
+    }
+  }
+  cargo era: int = y / 400
+  check ALL {
+    "y < 0": y < 0
+    passed {
+      era = (y - 399) / 400
+    }
+  }
+  cargo yoe: int = y - era * 400
+  cargo mp: int = m - 3
+  cargo doy: int = (153 * mp + 2) / 5 + day - 1
+  cargo doe: int = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  deliver era * 146097 + doe - 719468
+}
+
+-- Whole epoch seconds for dt (ignores dt.nsec; inverse of date_utc).
+ship date_epoch(need dt: DateTime) -> int {
+  seal days: int = dispatch date_days(dt.year, dt.month, dt.day)
+  deliver days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
+}
+
+-- Weekday name from dt.weekday. Static view — do NOT str_drop it.
+ship date_weekday_name(need dt: DateTime) -> str {
+  check ALL { "dt.weekday == 0": dt.weekday == 0 passed { deliver "Sunday" } }
+  check ALL { "dt.weekday == 1": dt.weekday == 1 passed { deliver "Monday" } }
+  check ALL { "dt.weekday == 2": dt.weekday == 2 passed { deliver "Tuesday" } }
+  check ALL { "dt.weekday == 3": dt.weekday == 3 passed { deliver "Wednesday" } }
+  check ALL { "dt.weekday == 4": dt.weekday == 4 passed { deliver "Thursday" } }
+  check ALL { "dt.weekday == 5": dt.weekday == 5 passed { deliver "Friday" } }
+  check ALL { "dt.weekday == 6": dt.weekday == 6 passed { deliver "Saturday" } }
+  deliver ""
+}
+
+-- Month name from dt.month. Static view — do NOT str_drop it.
+ship date_month_name(need dt: DateTime) -> str {
+  check ALL { "dt.month == 1": dt.month == 1 passed { deliver "January" } }
+  check ALL { "dt.month == 2": dt.month == 2 passed { deliver "February" } }
+  check ALL { "dt.month == 3": dt.month == 3 passed { deliver "March" } }
+  check ALL { "dt.month == 4": dt.month == 4 passed { deliver "April" } }
+  check ALL { "dt.month == 5": dt.month == 5 passed { deliver "May" } }
+  check ALL { "dt.month == 6": dt.month == 6 passed { deliver "June" } }
+  check ALL { "dt.month == 7": dt.month == 7 passed { deliver "July" } }
+  check ALL { "dt.month == 8": dt.month == 8 passed { deliver "August" } }
+  check ALL { "dt.month == 9": dt.month == 9 passed { deliver "September" } }
+  check ALL { "dt.month == 10": dt.month == 10 passed { deliver "October" } }
+  check ALL { "dt.month == 11": dt.month == 11 passed { deliver "November" } }
+  check ALL { "dt.month == 12": dt.month == 12 passed { deliver "December" } }
+  deliver ""
+}
+
+-- -------------------------------------------------------------- formatting
+
+-- Two-digit zero-padded decimal text ("07"). Owned; str_drop it.
+ship dt_pad2(need n: int) -> str {
+  check ALL {
+    "n < 10": n < 10
+    passed {
+      seal d: str = dispatch str_from_int(n)
+      seal out: str = dispatch str_concat("0", d)
+      dispatch str_drop(d)
+      deliver out
+    }
+  }
+  deliver dispatch str_from_int(n)
+}
+
+-- Four-digit zero-padded decimal text ("0987"). Owned; str_drop it.
+-- Values above 9999 print un-padded (str_from_int width).
+ship dt_pad4(need n: int) -> str {
+  check ALL {
+    "n >= 1000": n >= 1000
+    passed {
+      deliver dispatch str_from_int(n)
+    }
+  }
+  check ALL {
+    "n >= 100": n >= 100
+    passed {
+      seal d: str = dispatch str_from_int(n)
+      seal out: str = dispatch str_concat("0", d)
+      dispatch str_drop(d)
+      deliver out
+    }
+  }
+  seal d: str = dispatch dt_pad2(n)
+  seal out: str = dispatch str_concat("00", d)
+  dispatch str_drop(d)
+  deliver out
+}
+
+-- Push n as two digits into a buffer.
+ship dt_push2(need b: ptr<StrBuf>, need n: int) -> void {
+  seal s: str = dispatch dt_pad2(n)
+  dispatch buf_push_str(b, s)
+  dispatch str_drop(s)
+  deliver
+}
+
+-- Push n as four digits into a buffer.
+ship dt_push4(need b: ptr<StrBuf>, need n: int) -> void {
+  seal s: str = dispatch dt_pad4(n)
+  dispatch buf_push_str(b, s)
+  dispatch str_drop(s)
+  deliver
+}
+
+-- Push dt's date part (YYYY-MM-DD) into a buffer.
+ship dt_push_date(need b: ptr<StrBuf>, need dt: DateTime) -> void {
+  dispatch dt_push4(b, dt.year)
+  dispatch buf_push_byte(b, '-')
+  dispatch dt_push2(b, dt.month)
+  dispatch buf_push_byte(b, '-')
+  dispatch dt_push2(b, dt.day)
+  deliver
+}
+
+-- Push dt's time part (HH:MM:SS) into a buffer.
+ship dt_push_time(need b: ptr<StrBuf>, need dt: DateTime) -> void {
+  dispatch dt_push2(b, dt.hour)
+  dispatch buf_push_byte(b, ':')
+  dispatch dt_push2(b, dt.minute)
+  dispatch buf_push_byte(b, ':')
+  dispatch dt_push2(b, dt.second)
+  deliver
+}
+
+-- "YYYY-MM-DD HH:MM:SS" from dt's own fields. Owned; str_drop it.
+ship date_iso(need dt: DateTime) -> str {
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch dt_push_date(addr b, dt)
+  dispatch buf_push_byte(addr b, ' ')
+  dispatch dt_push_time(addr b, dt)
+  seal out: str = dispatch buf_finish(addr b)
+  deliver out
+}
+
+-- RFC 3339 timestamp from dt's fields with its UTC offset:
+-- "...Z" when gmtoff is zero, "+HH:MM" / "-HH:MM" otherwise. Owned.
+ship date_iso_utc(need dt: DateTime) -> str {
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch dt_push_date(addr b, dt)
+  dispatch buf_push_byte(addr b, 'T')
+  dispatch dt_push_time(addr b, dt)
+  check ALL {
+    "dt.gmtoff == 0": dt.gmtoff == 0
+    passed {
+      dispatch buf_push_byte(addr b, 'Z')
+    }
+    failed {
+      cargo off: int = dt.gmtoff
+      check ALL {
+        "off < 0": off < 0
+        passed {
+          off = 0 - off
+        }
+      }
+      check ALL {
+        "dt.gmtoff < 0": dt.gmtoff < 0
+        passed {
+          dispatch buf_push_byte(addr b, '-')
+        }
+        failed {
+          dispatch buf_push_byte(addr b, '+')
+        }
+      }
+      dispatch dt_push2(addr b, off / 3600)
+      dispatch buf_push_byte(addr b, ':')
+      dispatch dt_push2(addr b, (off % 3600) / 60)
+    }
+  }
+  seal out: str = dispatch buf_finish(addr b)
+  deliver out
+}
+
+-- Abbreviated weekday name (RFC 9110 IMF-fixdate). Static view — do NOT
+-- str_drop it. Falls back to "???" for out-of-range input.
+ship dt_wday3(need dt: DateTime) -> str {
+  check ALL { "dt.weekday == 0": dt.weekday == 0 passed { deliver "Sun" } }
+  check ALL { "dt.weekday == 1": dt.weekday == 1 passed { deliver "Mon" } }
+  check ALL { "dt.weekday == 2": dt.weekday == 2 passed { deliver "Tue" } }
+  check ALL { "dt.weekday == 3": dt.weekday == 3 passed { deliver "Wed" } }
+  check ALL { "dt.weekday == 4": dt.weekday == 4 passed { deliver "Thu" } }
+  check ALL { "dt.weekday == 5": dt.weekday == 5 passed { deliver "Fri" } }
+  check ALL { "dt.weekday == 6": dt.weekday == 6 passed { deliver "Sat" } }
+  deliver "???"
+}
+
+-- Abbreviated month name (RFC 9110 IMF-fixdate). Static view — do NOT
+-- str_drop it. Falls back to "???" for out-of-range input.
+ship dt_mon3(need dt: DateTime) -> str {
+  check ALL { "dt.month == 1": dt.month == 1 passed { deliver "Jan" } }
+  check ALL { "dt.month == 2": dt.month == 2 passed { deliver "Feb" } }
+  check ALL { "dt.month == 3": dt.month == 3 passed { deliver "Mar" } }
+  check ALL { "dt.month == 4": dt.month == 4 passed { deliver "Apr" } }
+  check ALL { "dt.month == 5": dt.month == 5 passed { deliver "May" } }
+  check ALL { "dt.month == 6": dt.month == 6 passed { deliver "Jun" } }
+  check ALL { "dt.month == 7": dt.month == 7 passed { deliver "Jul" } }
+  check ALL { "dt.month == 8": dt.month == 8 passed { deliver "Aug" } }
+  check ALL { "dt.month == 9": dt.month == 9 passed { deliver "Sep" } }
+  check ALL { "dt.month == 10": dt.month == 10 passed { deliver "Oct" } }
+  check ALL { "dt.month == 11": dt.month == 11 passed { deliver "Nov" } }
+  check ALL { "dt.month == 12": dt.month == 12 passed { deliver "Dec" } }
+  deliver "???"
+}
+
+-- HTTP-date (RFC 9110 IMF-fixdate) from dt's fields:
+-- "Sat, 05 Dec 2026 14:30:00 GMT". Pass UTC fields (date_now_utc);
+-- a local DateTime would print wrong numbers next to GMT. Owned.
+ship date_http(need dt: DateTime) -> str {
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch buf_push_str(addr b, dispatch dt_wday3(dt))
+  dispatch buf_push_str(addr b, ", ")
+  dispatch dt_push2(addr b, dt.day)
+  dispatch buf_push_byte(addr b, ' ')
+  dispatch buf_push_str(addr b, dispatch dt_mon3(dt))
+  dispatch buf_push_byte(addr b, ' ')
+  dispatch dt_push4(addr b, dt.year)
+  dispatch buf_push_byte(addr b, ' ')
+  dispatch dt_push_time(addr b, dt)
+  dispatch buf_push_str(addr b, " GMT")
+  seal out: str = dispatch buf_finish(addr b)
+  deliver out
+}

@@ -1,0 +1,22 @@
+-- cascades: unary/compare/init/convert/drop edge cases, several errors
+record R {
+  a: frob,
+  b: int
+}
+
+ship main() -> void {
+  cargo m: byte = 0 - 'a'
+  cargo nt: bool = not 5
+  cargo an: bool = 1 and 2
+  cargo cs: bool = "s" == 1
+  cargo ru: int = 0 - true
+  cargo r: R = R { b = 1 }
+  cargo r2: R = R { a = 1, b = "x" }
+  cargo v2: int = convert int(1i32)
+  drop "str literal"
+  cargo s2: str = "abc"
+  cargo y1: int = s2[0]
+  cargo z2: int = 1 % 2.0
+  cargo w2: bool = 1 < "a"
+  cargo q2: int = 3 == 3
+}

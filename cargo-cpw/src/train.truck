@@ -1,0 +1,715 @@
+-- src/train.truck — training, optimizer and checkpoint persistence.
+--
+-- The optimizer treats every CPW value as ONE logical parameter: it reads the
+-- float32 master value, computes one gradient, applies one AdamW update and
+-- re-encodes the complete CPW representation. Optimizer moments belong to the
+-- logical parameter and are stored as float32, never per chunk.
+--
+-- Checkpoints are self-describing and validated before any allocation:
+--   "CARGOM01" | u32 version | config | vocab | step | nparams |
+--   CPW weights (6 int32 each) | Adam m (f32 bits) | Adam v (f32 bits) |
+--   memory state | FNV-1a hash of every preceding byte
+
+import "std/io.truck"
+import "std/str.truck"
+import "std/time.truck"
+import "std/sys.truck"
+import "std/numerics/scalar.truck"
+import "util.truck"
+import "core.truck"
+import "cpw.truck"
+import "model.truck"
+
+seal CK_MAGIC0: int = 1128624128
+seal CK_MAGIC1: int = 1330407568
+-- v2: the vocabulary block stores BPE merge rules instead of a byte table
+seal CK_VERSION: int = 2
+
+-- ------------------------------------------------------------------ grads
+
+ship grads_zero(need m: ptr<Model>) -> void {
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    m^.g[i] = 0.0
+    i = i + 1
+  }
+  deliver
+}
+
+ship grads_scale(need m: ptr<Model>, need s: float32) -> void {
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    m^.g[i] = m^.g[i] * s
+    i = i + 1
+  }
+  deliver
+}
+
+-- Global-norm clipping; delivers the applied scale.
+ship grads_clip(need m: ptr<Model>, need max_norm: float32) -> float32 {
+  cargo sq: float32 = 0.0
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    sq = sq + m^.g[i] * m^.g[i]
+    i = i + 1
+  }
+  seal nrm: float32 = dispatch sqrtf(sq)
+  check ALL {
+    "within": nrm <= max_norm or nrm == 0.0
+    passed { deliver 1.0 }
+  }
+  seal sc: float32 = max_norm / nrm
+  i = 0
+  until i >= m^.lay.total {
+    m^.g[i] = m^.g[i] * sc
+    i = i + 1
+  }
+  deliver sc
+}
+
+-- ---------------------------------------------------------------- optimizer
+
+-- AdamW with decoupled weight decay. One update per logical parameter.
+ship optimizer_step(need m: ptr<Model>, need lr: float32, need wd: float32) -> void {
+  seal b1: float32 = 0.9
+  seal b2: float32 = 0.999
+  seal eps: float32 = 0.00000001
+  m^.step = m^.step + 1
+  seal t: int = m^.step
+  seal bc1: float32 = 1.0 - dispatch powf(b1, convert float32(t))
+  seal bc2: float32 = 1.0 - dispatch powf(b2, convert float32(t))
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    seal g: float32 = m^.g[i]
+    seal mm: float32 = b1 * m^.optm[i] + (1.0 - b1) * g
+    seal vv: float32 = b2 * m^.optv[i] + (1.0 - b2) * g * g
+    m^.optm[i] = mm
+    m^.optv[i] = vv
+    seal mh: float32 = mm / bc1
+    seal vh: float32 = vv / bc2
+    seal upd: float32 = mh / (dispatch sqrtf(vh) + eps)
+    m^.w[i] = m^.w[i] - lr * (upd + wd * m^.w[i])
+    i = i + 1
+  }
+  dispatch model_reencode(m)
+  deliver
+}
+
+-- ------------------------------------------------------------------ data
+
+record Dataset {
+  ids: slice<int>,
+  n: int,
+  vocab: ptr<Vocab>
+}
+
+-- Pre-tokenized corpus cache: "CARGOI01" | u32 vocab | u32 corpus_len |
+-- u32 fnv1a(corpus) | u32 n_ids | ids. Encoding a multi-megabyte corpus with
+-- two thousand merge rules costs one scan per rule, so the result is cached
+-- on disk and reused whenever corpus, length and vocabulary all match.
+
+ship ids_cache_path_ok(need path: str) -> int {
+  check ALL {
+    "empty": path.len == 0
+    passed { deliver 0 }
+  }
+  deliver 1
+}
+
+ship ids_cache_load(need path: str, need corpus: str, need vocab_n: int) -> slice<int> {
+  cargo empty: slice<int> = dispatch alloc_i32(1)
+  empty.ptr = nowhere
+  check ALL {
+    "no cache": dispatch ids_cache_path_ok(path) == 0
+    passed { deliver empty }
+  }
+  seal text: str = dispatch read_file(path)
+  check ALL {
+    "read": text.ptr == nowhere
+    passed { deliver empty }
+  }
+  seal buf: slice<byte> = dispatch alloc_bytes(text.len)
+  dispatch memcpy(buf.ptr, text.ptr, text.len)
+  dispatch str_drop(text)
+  cargo good: int = 1
+  check ALL {
+    "magic": buf[0] == 'C' and buf[1] == 'A' and buf[2] == 'R' and buf[3] == 'G' and
+             buf[4] == 'O' and buf[5] == 'I' and buf[6] == '0' and buf[7] == '1'
+    passed { }
+    failed { good = 0 }
+  }
+  check ALL {
+    "vocab": good == 1 and dispatch read_i32(buf, 8) == vocab_n
+    passed { }
+    failed { good = 0 }
+  }
+  check ALL {
+    "length": good == 1 and dispatch read_i32(buf, 12) == corpus.len
+    passed { }
+    failed { good = 0 }
+  }
+  check ALL {
+    "hash": good == 1 and dispatch read_i32(buf, 16) == dispatch fnv1a_str(corpus)
+    passed { }
+    failed { good = 0 }
+  }
+  cargo n: int = 0
+  check ALL {
+    "count": good == 1
+    passed { n = dispatch read_i32(buf, 20) }
+  }
+  check ALL {
+    "size": good == 1 and n > 0 and text.len == 24 + 4 * n
+    passed { }
+    failed { good = 0 }
+  }
+  check ALL {
+    "hit": good == 1
+    passed {
+      seal ids: slice<int> = dispatch alloc_i32(n)
+      cargo i: int = 0
+      until i >= n {
+        ids[i] = dispatch read_i32(buf, 24 + 4 * i)
+        i = i + 1
+      }
+      drop buf
+      deliver ids
+    }
+  }
+  drop buf
+  deliver empty
+}
+
+ship ids_cache_save(need path: str, need corpus: str, need vocab_n: int,
+                    need ids: slice<int>) -> int {
+  check ALL {
+    "no cache": dispatch ids_cache_path_ok(path) == 0
+    passed { deliver 0 - 1 }
+  }
+  seal sz: int = 24 + 4 * ids.len
+  seal buf: slice<byte> = dispatch alloc_bytes(sz)
+  buf[0] = 'C'
+  buf[1] = 'A'
+  buf[2] = 'R'
+  buf[3] = 'G'
+  buf[4] = 'O'
+  buf[5] = 'I'
+  buf[6] = '0'
+  buf[7] = '1'
+  dispatch push_i32(buf, 8, vocab_n)
+  dispatch push_i32(buf, 12, corpus.len)
+  dispatch push_i32(buf, 16, dispatch fnv1a_str(corpus))
+  dispatch push_i32(buf, 20, ids.len)
+  cargo i: int = 0
+  until i >= ids.len {
+    dispatch push_i32(buf, 24 + 4 * i, ids[i])
+    i = i + 1
+  }
+  seal data: str = str { ptr = buf.ptr, len = sz }
+  seal rc: int = dispatch write_file(path, data)
+  drop buf
+  deliver rc
+}
+
+-- Build the dataset: train a BPE tokenizer on a prefix of the corpus (or use
+-- the supplied one), then encode the whole corpus. When cache_path is set the
+-- token ids are cached on disk keyed by corpus hash and vocabulary size.
+ship dataset_build(need text: str, need merges: int, need sample_bytes: int,
+                   need cache_path: str) -> Dataset {
+  cargo slen: int = text.len
+  check ALL {
+    "sample cap": slen > sample_bytes
+    passed { slen = sample_bytes }
+  }
+  seal sample: str = str { ptr = text.ptr, len = slen }
+  seal v: ptr<Vocab> = dispatch bpe_train(sample, merges)
+  deliver dispatch dataset_finish(text, v, cache_path)
+}
+
+ship dataset_from_vocab(need text: str, need v: ptr<Vocab>, need cache_path: str) -> Dataset {
+  deliver dispatch dataset_finish(text, v, cache_path)
+}
+
+ship dataset_finish(need text: str, need v: ptr<Vocab>, need cache_path: str) -> Dataset {
+  cargo ids: slice<int> = dispatch ids_cache_load(cache_path, text, v^.n)
+  check ALL {
+    "cache hit": ids.ptr != nowhere
+    passed { }
+    failed {
+      ids = dispatch vocab_encode(v, text, 1)
+      dispatch ids_cache_save(cache_path, text, v^.n, ids)
+    }
+  }
+  deliver Dataset { ids = ids, n = ids.len, vocab = v }
+}
+
+ship fnv1a_str(need text: str) -> int {
+  cargo h: int = 2166136261
+  cargo i: int = 0
+  until i >= text.len {
+    h = (h bxor convert int(text.ptr[i])) * 16777619
+    h = h band 4294967295
+    i = i + 1
+  }
+  deliver h band 4294967295
+}
+
+-- One optimizer step over `batch` sampled windows. Delivers mean loss.
+
+
+ship train_step(need m: ptr<Model>, need tp: ptr<Tape>, need ds: ptr<Dataset>,
+                need seed: ptr<int>, need batch: int) -> float32 {
+  seal cfg: Config = m^.cfg
+  seal L: int = cfg.seq_len
+  cargo total: float32 = 0.0
+  cargo count: int = 0
+  dispatch grads_zero(m)
+  cargo b: int = 0
+  until b >= batch {
+    seal span: int = ds^.n - L - 2
+    check ALL {
+      "corpus too small": span <= 0
+      passed {
+        dispatch eprint("corpus is too small for seq_len\n")
+        dispatch quit(2)
+      }
+    }
+    seal u: float32 = dispatch rng_uniform(seed)
+    cargo start: int = convert int(convert float32(span) * u)
+    seal toks: slice<int> = dispatch alloc_i32(L)
+    seal tgts: slice<int> = dispatch alloc_i32(L)
+    cargo i: int = 0
+    until i >= L {
+      toks[i] = ds^.ids[start + i]
+      tgts[i] = ds^.ids[start + i + 1]
+      i = i + 1
+    }
+    dispatch model_reset_state(m)
+    dispatch cargo_forward_chunk(m, tp, toks, L)
+    i = 0
+    until i >= L {
+      dispatch cargo_loss_token(m, tp, i, tgts[i])
+      total = total + tp^.loss[i]
+      i = i + 1
+    }
+    count = count + L
+    dispatch cargo_backward_chunk(m, tp, L)
+    drop toks
+    drop tgts
+    b = b + 1
+  }
+  -- mean loss and mean gradient
+  cargo mean: float32 = total / convert float32(count)
+  dispatch grads_scale(m, 1.0 / convert float32(count))
+  seal clipn: float32 = convert float32(cfg.clip_milli) / convert float32(1000.0)
+  cargo gi2: int = 0
+  cargo gbad: int = 0 - 1
+  until gi2 >= m^.lay.total {
+        gi2 = gi2 + 1
+  }
+    seal gsc: float32 = dispatch grads_clip(m, clipn)
+  dispatch optimizer_step(m, convert float32(cfg.lr_milli) / convert float32(1000.0), 0.01)
+  cargo wi: int = 0
+  cargo wbad: int = 0 - 1
+  until wi >= m^.lay.total {
+        wi = wi + 1
+  }
+    dispatch cargo_memory_commit(m, tp, L)
+  deliver mean
+}
+
+-- -------------------------------------------------------------- checkpoint
+
+ship push_f32(need buf: slice<byte>, need off: int, need v: float32) -> void {
+  cargo x: float32 = v
+  seal p: ptr<float32> = addr x
+  seal ip: ptr<int32> = convert ptr<int32>(p)
+  dispatch push_i32(buf, off, convert int(ip^))
+  deliver
+}
+
+ship read_f32(need buf: slice<byte>, need off: int) -> float32 {
+  seal bits: int = dispatch read_i32(buf, off)
+  cargo b: int32 = convert int32(bits)
+  seal p: ptr<int32> = addr b
+  seal fp: ptr<float32> = convert ptr<float32>(p)
+  deliver fp^
+}
+
+-- Exact byte size of a checkpoint for a given config and vocab size.
+ship ckpt_size(need c: Config, need vocab_n: int) -> int {
+  seal lay: Layout = dispatch layout_build(c)
+  cargo n: int = lay.total
+  cargo sz: int = 8 + 4 + dispatch config_bytes()
+  sz = sz + dispatch vocab_bytes(vocab_n)
+  sz = sz + 4 + 4
+  sz = sz + n * 24
+  sz = sz + n * 4 + n * 4
+  sz = sz + 4 + c.mem_cap * (12 + 8 * c.mem_dim)
+  sz = sz + 4
+  deliver sz
+}
+
+ship ckpt_save(need path: str, need m: ptr<Model>, need v: ptr<Vocab>) -> int {
+  seal sz: int = dispatch ckpt_size(m^.cfg, v^.n)
+  seal buf: slice<byte> = dispatch alloc_bytes(sz)
+  cargo o: int = 0
+  buf[0] = 'C'
+  buf[1] = 'A'
+  buf[2] = 'R'
+  buf[3] = 'G'
+  buf[4] = 'O'
+  buf[5] = 'M'
+  buf[6] = '0'
+  buf[7] = '1'
+  o = 8
+  dispatch push_i32(buf, o, CK_VERSION)
+  o = o + 4
+  dispatch config_push(buf, o, m^.cfg)
+  o = o + dispatch config_bytes()
+  dispatch vocab_push(buf, o, v)
+  o = o + dispatch vocab_bytes(v^.n)
+  dispatch push_i32(buf, o, m^.step)
+  o = o + 4
+  dispatch push_i32(buf, o, m^.lay.total)
+  o = o + 4
+  cargo i: int = 0
+  until i >= m^.lay.total {
+    dispatch cpw_push(buf, o, m^.cpw[i])
+    o = o + 24
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.lay.total {
+    dispatch push_f32(buf, o, m^.optm[i])
+    o = o + 4
+    i = i + 1
+  }
+  i = 0
+  until i >= m^.lay.total {
+    dispatch push_f32(buf, o, m^.optv[i])
+    o = o + 4
+    i = i + 1
+  }
+  dispatch push_i32(buf, o, m^.mem.n)
+  o = o + 4
+  cargo s: int = 0
+  until s >= m^.cfg.mem_cap {
+    dispatch push_i32(buf, o, m^.mem.used[s])
+    o = o + 4
+    dispatch push_i32(buf, o, m^.mem.usage[s])
+    o = o + 4
+    dispatch push_i32(buf, o, m^.mem.age[s])
+    o = o + 4
+    cargo d: int = 0
+    until d >= m^.cfg.mem_dim {
+      dispatch push_f32(buf, o, m^.mem.keys[s * m^.cfg.mem_dim + d])
+      o = o + 4
+      d = d + 1
+    }
+    d = 0
+    until d >= m^.cfg.mem_dim {
+      dispatch push_f32(buf, o, m^.mem.vals[s * m^.cfg.mem_dim + d])
+      o = o + 4
+      d = d + 1
+    }
+    s = s + 1
+  }
+  seal h: int = dispatch fnv1a(buf, o)
+  dispatch push_i32(buf, o, h)
+  o = o + 4
+  seal data: str = str { ptr = buf.ptr, len = o }
+  seal rc: int = dispatch write_file(path, data)
+  drop buf
+  deliver rc
+}
+
+ship fnv1a(need buf: slice<byte>, need n: int) -> int {
+  cargo h: int = 2166136261
+  cargo i: int = 0
+  until i >= n {
+    h = (h bxor convert int(buf[i])) * 16777619
+    h = h band 4294967295
+    i = i + 1
+  }
+  deliver h band 4294967295
+}
+
+-- Load and fully validate a checkpoint. ok: 1 = fine, 0 = bad, -1 = io error.
+record Loaded {
+  ok: int,
+  cfg: Config,
+  vocab: ptr<Vocab>,
+  model: ptr<Model>
+}
+
+ship ckpt_load(need path: str) -> Loaded {
+  seal text: str = dispatch read_file(path)
+  check ALL {
+    "read": text.ptr == nowhere
+    passed {
+      dispatch eprint("cannot read checkpoint\n")
+      deliver Loaded { ok = 0 - 1, cfg = dispatch config_default(), vocab = nowhere, model = nowhere }
+    }
+  }
+  seal flen: int = text.len
+  seal buf: slice<byte> = dispatch alloc_bytes(flen)
+  dispatch memcpy(buf.ptr, text.ptr, flen)
+  dispatch str_drop(text)
+  cargo okc: int = 1
+  cargo o: int = 8
+  check ALL {
+    "header": flen >= 8
+    passed { }
+    failed {
+      dispatch eprint("checkpoint is too short\n")
+      okc = 0
+    }
+  }
+  check ALL {
+    "magic": okc == 1
+    passed {
+      check ALL {
+        "magic ok": buf[0] == 'C' and buf[1] == 'A' and buf[2] == 'R' and buf[3] == 'G' and
+                    buf[4] == 'O' and buf[5] == 'M' and buf[6] == '0' and buf[7] == '1'
+        passed { }
+        failed {
+          dispatch eprint("bad checkpoint magic\n")
+          okc = 0
+        }
+      }
+    }
+  }
+  check ALL {
+    "version": okc == 1
+    passed {
+      check ALL {
+        "version ok": dispatch read_i32(buf, o) == CK_VERSION
+        passed { }
+        failed {
+          dispatch eprint("unsupported checkpoint version\n")
+          okc = 0
+        }
+      }
+    }
+  }
+  o = o + 4
+  seal cfg: Config = dispatch config_read(buf, o, addr okc)
+  check ALL {
+    "config": okc == 1
+    passed { }
+    failed {
+      dispatch eprint("invalid configuration in checkpoint\n")
+      okc = 0
+    }
+  }
+  o = o + dispatch config_bytes()
+  seal v: ptr<Vocab> = dispatch vocab_read(buf, o, addr okc)
+  check ALL {
+    "vocab": okc == 1
+    passed { }
+    failed {
+      dispatch eprint("invalid vocabulary in checkpoint\n")
+      okc = 0
+    }
+  }
+  o = o + dispatch vocab_bytes(v^.n)
+  seal step: int = dispatch read_i32(buf, o)
+  o = o + 4
+  seal nparams: int = dispatch read_i32(buf, o)
+  o = o + 4
+  seal lay: Layout = dispatch layout_build(cfg)
+  check ALL {
+    "param count": okc == 1
+    passed {
+      check ALL {
+        "count ok": nparams == lay.total
+        passed { }
+        failed {
+          dispatch eprint("checkpoint parameter count does not match its configuration\n")
+          okc = 0
+        }
+      }
+    }
+  }
+  seal need_bytes: int = dispatch ckpt_size(cfg, v^.n)
+  check ALL {
+    "size": okc == 1
+    passed {
+      check ALL {
+        "size ok": flen >= need_bytes
+        passed { }
+        failed {
+          dispatch eprint("checkpoint is truncated\n")
+          okc = 0
+        }
+      }
+    }
+  }
+  check ALL {
+    "hash": okc == 1
+    passed {
+      check ALL {
+        "hash ok": (dispatch read_i32(buf, need_bytes - 4) band 4294967295) == dispatch fnv1a(buf, need_bytes - 4)
+        passed { }
+        failed {
+          dispatch eprint("checkpoint integrity check failed\n")
+          okc = 0
+        }
+      }
+    }
+  }
+  cargo mp: ptr<Model> = nowhere
+  cargo cpwbad: int = 0
+  check ALL {
+    "load": okc == 1
+    passed {
+      mp = dispatch model_new(cfg)
+      mp^.step = step
+      cargo i: int = 0
+      until i >= nparams {
+        mp^.cpw[i] = dispatch cpw_read(buf, o, addr okc)
+        check ALL {
+          "cpw ok": okc == 1
+          passed { }
+          failed { cpwbad = 1 }
+        }
+        o = o + 24
+        i = i + 1
+      }
+      i = 0
+      until i >= nparams {
+        mp^.optm[i] = dispatch read_f32(buf, o)
+        o = o + 4
+        i = i + 1
+      }
+      i = 0
+      until i >= nparams {
+        mp^.optv[i] = dispatch read_f32(buf, o)
+        o = o + 4
+        i = i + 1
+      }
+      dispatch model_decode_cpw(mp, 3)
+      mp^.mem.n = dispatch read_i32(buf, o)
+      o = o + 4
+      cargo s: int = 0
+      until s >= cfg.mem_cap {
+        mp^.mem.used[s] = dispatch read_i32(buf, o)
+        o = o + 4
+        mp^.mem.usage[s] = dispatch read_i32(buf, o)
+        o = o + 4
+        mp^.mem.age[s] = dispatch read_i32(buf, o)
+        o = o + 4
+        cargo d: int = 0
+        until d >= cfg.mem_dim {
+          mp^.mem.keys[s * cfg.mem_dim + d] = dispatch read_f32(buf, o)
+          o = o + 4
+          d = d + 1
+        }
+        d = 0
+        until d >= cfg.mem_dim {
+          mp^.mem.vals[s * cfg.mem_dim + d] = dispatch read_f32(buf, o)
+          o = o + 4
+          d = d + 1
+        }
+        s = s + 1
+      }
+      mp^.mem.clock = 0
+      cargo k: int = 0
+      until k >= cfg.mem_cap {
+        check ALL {
+          "max age": mp^.mem.age[k] > mp^.mem.clock
+          passed { mp^.mem.clock = mp^.mem.age[k] }
+        }
+        k = k + 1
+      }
+      mp^.mem.recent_n = 0
+    }
+  }
+  drop buf
+  check ALL {
+    "cpw": cpwbad == 0
+    passed { }
+    failed {
+      dispatch eprint("invalid CPW weight in checkpoint\n")
+    }
+  }
+  deliver Loaded { ok = okc, cfg = cfg, vocab = v, model = mp }
+}
+
+record TrainStats {
+  loss: float32,
+  tokens: int,
+  seconds: int,
+  steps: int,
+  writes: int
+}
+
+ship train_run(need m: ptr<Model>, need tp: ptr<Tape>, need ds: ptr<Dataset>,
+               need steps: int, need seed: ptr<int>, need ckpt_path: str, need ckpt_every: int) -> TrainStats {
+  seal t0: Timer = dispatch timer_start()
+  cargo sum: float32 = 0.0
+  cargo cnt: int = 0
+  cargo st: int = 0
+  cargo writes: int = 0
+  until st >= steps {
+    seal ls: float32 = dispatch train_step(m, tp, ds, seed, m^.cfg.batch)
+    sum = sum + ls
+    writes = writes + m^.mem.n
+    cnt = cnt + 1
+        check ALL {
+      "report": (st % 10) == 0 or st + 1 == steps
+      passed {
+        dispatch report("step ")
+        dispatch report(dispatch fmt_int_width(st + 1, 6))
+        dispatch report("  loss ")
+        dispatch report(dispatch fmt_f32(ls, 5))
+        dispatch report("  cycles ")
+        dispatch print_int(dispatch avg_cycles(tp, m^.cfg.seq_len))
+        dispatch report("  mem ")
+        dispatch print_int(m^.mem.n)
+        dispatch report("  ")
+        dispatch report(dispatch fmt_f32(convert float32(cnt), 0))
+        dispatch report("\n")
+      }
+    }
+    check ALL {
+      "interval": ckpt_every > 0 and (st + 1) % ckpt_every == 0 and st + 1 < steps
+      passed {
+        seal rc: int = dispatch ckpt_save(ckpt_path, m, ds^.vocab)
+        check ALL {
+          "saved": rc == 0
+          passed {
+            dispatch report("checkpoint at step ")
+            dispatch print_int(st + 1)
+            dispatch report("\n")
+          }
+        }
+      }
+    }
+    st = st + 1
+  }
+  cargo elapsed: int = dispatch timer_ms(t0)
+  check ALL {
+    "zero time": elapsed <= 0
+    passed { elapsed = 1 }
+  }
+  seal ml: float32 = sum / convert float32(cnt)
+  seal tk: int = cnt * m^.cfg.seq_len * m^.cfg.batch
+  deliver TrainStats { loss = ml, tokens = tk, seconds = elapsed, steps = steps, writes = writes }
+}
+
+ship avg_cycles(need tp: ptr<Tape>, need n: int) -> int {
+  cargo s: int = 0
+  cargo i: int = 0
+  until i >= n {
+    s = s + tp^.cycles[i]
+    i = i + 1
+  }
+  check ALL {
+    "n > 0": n > 0
+    passed { }
+    failed { deliver 0 }
+  }
+  deliver s / n
+}

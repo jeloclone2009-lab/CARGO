@@ -1,0 +1,9 @@
+ship f(need x: transit slice<int>) -> void {
+  release x
+  deliver
+}
+ship main() -> int {
+  cargo xs: slice<int> = make int[3]
+  dispatch f(xs)
+  deliver 0
+}

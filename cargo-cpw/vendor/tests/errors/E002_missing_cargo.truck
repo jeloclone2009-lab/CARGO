@@ -1,0 +1,2 @@
+-- E002: binding is missing 'cargo' or 'seal' (parser)
+x: int = 1

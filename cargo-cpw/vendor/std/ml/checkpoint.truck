@@ -1,0 +1,399 @@
+-- std/ml/checkpoint.truck — model serialization and checkpoints
+-- (Logistics v1.8, roadmap §18)
+--
+-- Binary format "TRCK" v1 (little-endian):
+--   magic "TRCK" | u32 version=1 | u32 flags (0 = inference export,
+--   1 = training checkpoint) | u32 arch_len | arch bytes | u32 step |
+--   u32 nparams | per param: u32 len, len * f32 |
+--   [flags & 1] per param: u32 len, len * f32 (m), u32 len, len * f32 (v)
+--   | u64 FNV-1a hash of every preceding byte
+--
+-- Separate inference exports (no optimizer state) from full training
+-- checkpoints. The loader validates magic, version, hash and every declared
+-- size BEFORE allocating, so a corrupt file can never trigger a huge
+-- allocation. Endianness: little-endian (x86-64 and aarch64 Linux).
+
+import "autodiff.truck"
+import "optimizers.truck"
+import "../numerics/scalar.truck"
+import "../io.truck"
+import "../buf.truck"
+import "../str.truck"
+
+record Ckpt {
+  ok: int,
+  arch: str,
+  step: int,
+  has_opt: int,
+  n: int,
+  lens: ptr<int>,
+  vals: ptr<ptr<float32>>,
+  m: ptr<ptr<float32>>,
+  v: ptr<ptr<float32>>
+}
+
+-- ------------------------------------------------------------------ helpers
+
+ship ckpt_magic_ok(need p: ptr<byte>) -> bool {
+  deliver p[0] == convert byte(84) and p[1] == convert byte(82) and
+          p[2] == convert byte(67) and p[3] == convert byte(75)
+}
+
+-- FNV-1a 32-bit over a byte range (computed in 64-bit lanes; no overflow).
+ship ckpt_hash(need p: ptr<byte>, need n: int) -> int {
+  cargo h: int = 2166136261
+  cargo i: int = 0
+  until i >= n {
+    h = (h bxor convert int(p[i])) * 16777619
+    h = h band 4294967295
+    i = i + 1
+  }
+  deliver h band 4294967295
+}
+
+ship ckpt_u32_at(need p: ptr<byte>, need off: int) -> int {
+  seal q: ptr<int32> = convert ptr<int32>(addr p[off])
+  deliver convert int(q^) band 4294967295
+}
+
+ship ckpt_f32_at(need p: ptr<byte>, need off: int) -> float32 {
+  seal q: ptr<float32> = convert ptr<float32>(addr p[off])
+  deliver q^
+}
+
+-- Push a u32 little-endian.
+ship ckpt_push_u32(need b: ptr<StrBuf>, need v: int) -> void {
+  dispatch buf_push_byte(b, convert byte(v band 255))
+  dispatch buf_push_byte(b, convert byte((v shr 8) band 255))
+  dispatch buf_push_byte(b, convert byte((v shr 16) band 255))
+  dispatch buf_push_byte(b, convert byte((v shr 24) band 255))
+  deliver
+}
+
+-- Push an f32's bits little-endian (type-punned through a pointer).
+ship ckpt_push_f32(need b: ptr<StrBuf>, need v: float32) -> void {
+  cargo x: float32 = v
+  seal p: ptr<float32> = addr x
+  seal ip: ptr<int32> = convert ptr<int32>(p)
+  dispatch ckpt_push_u32(b, convert int(ip^))
+  deliver
+}
+
+-- ----------------------------------------------------------------- saving
+
+-- Inference export: parameters only (no optimizer state).
+ship ml_ckpt_save(need path: str, need arch: str, need t: ptr<Tape>) -> int {
+  deliver dispatch ml_ckpt_save_flags(path, arch, t, 0)
+}
+
+-- Full training checkpoint: parameters + Adam state + the step counter.
+ship ml_ckpt_save_full(need path: str, need arch: str, need t: ptr<Tape>) -> int {
+  deliver dispatch ml_ckpt_save_flags(path, arch, t, 1)
+}
+
+ship ml_ckpt_save_flags(need path: str, need arch: str, need t: ptr<Tape>, need flags: int) -> int {
+  cargo b: StrBuf = dispatch buf_new()
+  dispatch buf_push_byte(addr b, convert byte(84))
+  dispatch buf_push_byte(addr b, convert byte(82))
+  dispatch buf_push_byte(addr b, convert byte(67))
+  dispatch buf_push_byte(addr b, convert byte(75))
+  dispatch ckpt_push_u32(addr b, 1)
+  dispatch ckpt_push_u32(addr b, flags)
+  dispatch ckpt_push_u32(addr b, arch.len)
+  dispatch buf_push_str(addr b, arch)
+  dispatch ckpt_push_u32(addr b, t^.step)
+  dispatch ckpt_push_u32(addr b, t^.nparams)
+  cargo i: int = 0
+  until i >= t^.nvals {
+    check ALL {
+      "param slot": t^.param[i] == 1
+      passed {
+        dispatch ckpt_push_u32(addr b, t^.vlen[i])
+        cargo k: int = 0
+        until k >= t^.vlen[i] {
+          dispatch ckpt_push_f32(addr b, t^.vals[i][k])
+          k = k + 1
+        }
+        check ALL {
+          "training flags": flags == 1
+          passed {
+            dispatch ckpt_push_u32(addr b, t^.vlen[i])
+            k = 0
+            until k >= t^.vlen[i] {
+              dispatch ckpt_push_f32(addr b, t^.m[i][k])
+              k = k + 1
+            }
+            dispatch ckpt_push_u32(addr b, t^.vlen[i])
+            k = 0
+            until k >= t^.vlen[i] {
+              dispatch ckpt_push_f32(addr b, t^.v[i][k])
+              k = k + 1
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  -- hash the raw buffer BEFORE appending (buf_finish returns a view; any
+  -- later push may realloc and invalidate it)
+  seal h: int = dispatch ckpt_hash(b.data, b.len)
+  dispatch ckpt_push_u32(addr b, h)
+  seal out: str = dispatch buf_finish(addr b)
+  seal rc: int = dispatch write_file(path, out)
+  dispatch buf_free(addr b)
+  deliver rc
+}
+
+-- ----------------------------------------------------------------- loading
+
+-- Load and validate a checkpoint. ok == 0 means the file failed validation
+-- (nothing was allocated). arch is an owned string (str_drop it).
+ship ml_ckpt_load(need path: str) -> Ckpt {
+  cargo bad: Ckpt = Ckpt { ok = 0, arch = str { ptr = nowhere, len = 0 }, step = 0, has_opt = 0,
+                           n = 0, lens = nowhere, vals = nowhere, m = nowhere, v = nowhere }
+  seal raw: str = dispatch read_file(path)
+  check ALL {
+    "unreadable": raw.ptr == nowhere
+    passed {
+      dispatch eprint("ckpt: unreadable\n")
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  seal p: ptr<byte> = raw.ptr
+  seal size: int = raw.len
+  check ALL {
+    "too small": size < 28
+    passed {
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  check ALL {
+    "bad magic": not dispatch ckpt_magic_ok(p)
+    passed {
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  check ALL {
+    "bad version": dispatch ckpt_u32_at(p, 4) != 1
+    passed {
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  check ALL {
+    "hash mismatch": not dispatch ckpt_hash_ok(p, size)
+    passed {
+      dispatch eprint("ckpt: hash mismatch\n")
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  -- walk the header and validate every size before allocating
+  seal flags: int = dispatch ckpt_u32_at(p, 8)
+  seal arch_len: int = dispatch ckpt_u32_at(p, 12)
+  cargo off: int = 16 + arch_len
+  check ALL {
+    "arch beyond file": arch_len > size or off + 8 > size
+    passed {
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  seal step: int = dispatch ckpt_u32_at(p, off)
+  seal n: int = dispatch ckpt_u32_at(p, off + 4)
+  off = off + 8
+  cargo lens: ptr<int> = convert ptr<int>(dispatch malloc(n * 8 + 8))
+  cargo vals: ptr<ptr<float32>> = convert ptr<ptr<float32>>(dispatch malloc(n * 8 + 8))
+  cargo ms: ptr<ptr<float32>> = convert ptr<ptr<float32>>(dispatch malloc(n * 8 + 8))
+  cargo vs: ptr<ptr<float32>> = convert ptr<ptr<float32>>(dispatch malloc(n * 8 + 8))
+  check ALL {
+    "header alloc failed": lens == nowhere or vals == nowhere or ms == nowhere or vs == nowhere
+    passed {
+      dispatch str_drop(raw)
+      deliver bad
+    }
+  }
+  cargo i: int = 0
+  until i >= n {
+    lens[i] = 0
+    vals[i] = nowhere
+    ms[i] = nowhere
+    vs[i] = nowhere
+    i = i + 1
+  }
+  i = 0
+  until i >= n {
+    check ALL {
+      "len header beyond file": off + 4 > size
+      passed {
+        dispatch ckpt_free_partial(lens, vals, ms, vs, i)
+        dispatch str_drop(raw)
+        deliver bad
+      }
+    }
+    seal len: int = dispatch ckpt_u32_at(p, off)
+    off = off + 4
+    check ALL {
+      "param beyond file": off + len * 4 > size
+      passed {
+        dispatch ckpt_free_partial(lens, vals, ms, vs, i)
+        dispatch str_drop(raw)
+        deliver bad
+      }
+    }
+    lens[i] = len
+    vals[i] = convert ptr<float32>(dispatch malloc(len * 4 + 4))
+    check ALL {
+      "param alloc failed": vals[i] == nowhere
+      passed {
+        dispatch ckpt_free_partial(lens, vals, ms, vs, i)
+        dispatch str_drop(raw)
+        deliver bad
+      }
+    }
+    cargo k: int = 0
+    until k >= len {
+      vals[i][k] = dispatch ckpt_f32_at(p, off + k * 4)
+      k = k + 1
+    }
+    off = off + len * 4
+    check ALL {
+      "training checkpoint": flags == 1
+      passed {
+        check ALL {
+          "m beyond file": off + 4 + len * 4 > size
+          passed {
+            dispatch ckpt_free_partial(lens, vals, ms, vs, i + 1)
+            dispatch str_drop(raw)
+            deliver bad
+          }
+        }
+        off = off + 4
+        ms[i] = convert ptr<float32>(dispatch malloc(len * 4 + 4))
+        k = 0
+        until k >= len {
+          ms[i][k] = dispatch ckpt_f32_at(p, off + k * 4)
+          k = k + 1
+        }
+        off = off + len * 4
+        check ALL {
+          "v beyond file": off + 4 + len * 4 > size
+          passed {
+            dispatch ckpt_free_partial(lens, vals, ms, vs, i + 1)
+            dispatch str_drop(raw)
+            deliver bad
+          }
+        }
+        off = off + 4
+        vs[i] = convert ptr<float32>(dispatch malloc(len * 4 + 4))
+        k = 0
+        until k >= len {
+          vs[i][k] = dispatch ckpt_f32_at(p, off + k * 4)
+          k = k + 1
+        }
+        off = off + len * 4
+      }
+    }
+    i = i + 1
+  }
+  seal arch: str = dispatch str_concat(str { ptr = addr p[16], len = arch_len }, "")
+  dispatch str_drop(raw)
+  cargo out: Ckpt = Ckpt { ok = 1, arch = arch, step = step, has_opt = flags,
+                           n = n, lens = lens, vals = vals, m = ms, v = vs }
+  deliver out
+}
+
+ship ckpt_hash_ok(need p: ptr<byte>, need size: int) -> bool {
+  seal stored: int = dispatch ckpt_u32_at(p, size - 4)
+  deliver dispatch ckpt_hash(p, size - 4) == stored
+}
+
+-- Release partially loaded arrays (used by every validation failure path).
+ship ckpt_free_partial(need lens: ptr<int>, need vals: ptr<ptr<float32>>, need ms: ptr<ptr<float32>>, need vs: ptr<ptr<float32>>, need upto: int) -> void {
+  cargo i: int = 0
+  until i >= upto {
+    check ALL {
+      "param allocated": vals[i] != nowhere
+      passed {
+        dispatch free(convert ptr<byte>(vals[i]))
+      }
+    }
+    check ALL {
+      "m allocated": ms[i] != nowhere
+      passed {
+        dispatch free(convert ptr<byte>(ms[i]))
+      }
+    }
+    check ALL {
+      "v allocated": vs[i] != nowhere
+      passed {
+        dispatch free(convert ptr<byte>(vs[i]))
+      }
+    }
+    i = i + 1
+  }
+  dispatch free(convert ptr<byte>(lens))
+  dispatch free(convert ptr<byte>(vals))
+  dispatch free(convert ptr<byte>(ms))
+  dispatch free(convert ptr<byte>(vs))
+  deliver
+}
+
+-- Free a fully loaded checkpoint (and its arch string).
+ship ml_ckpt_free(need c: ptr<Ckpt>) -> void {
+  dispatch ckpt_free_partial(c^.lens, c^.vals, c^.m, c^.v, c^.n)
+  dispatch str_drop(c^.arch)
+  c^.ok = 0
+  deliver
+}
+
+-- Copy loaded parameters into a tape's param slots by creation order.
+-- Returns 0 on success, -1 on a count/shape mismatch (the tape is unchanged
+-- in that case — shapes are checked first).
+ship ml_ckpt_apply(need t: ptr<Tape>, need c: ptr<Ckpt>) -> int {
+  check ALL {
+    "count mismatch": c^.n != t^.nparams
+    passed {
+      deliver 0 - 1
+    }
+  }
+  -- shape check first: nothing is written unless every slot matches
+  cargo pi: int = 0
+  cargo i: int = 0
+  until i >= t^.nvals {
+    check ALL {
+      "param slot": t^.param[i] == 1
+      passed {
+        check ALL {
+          "shape mismatch": t^.vlen[i] != c^.lens[pi]
+          passed {
+            deliver 0 - 1
+          }
+        }
+        pi = pi + 1
+      }
+    }
+    i = i + 1
+  }
+  pi = 0
+  i = 0
+  until i >= t^.nvals {
+    check ALL {
+      "param slot": t^.param[i] == 1
+      passed {
+        cargo k: int = 0
+        until k >= t^.vlen[i] {
+          t^.vals[i][k] = c^.vals[pi][k]
+          k = k + 1
+        }
+        pi = pi + 1
+      }
+    }
+    i = i + 1
+  }
+  deliver 0
+}

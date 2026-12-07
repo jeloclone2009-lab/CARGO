@@ -1,0 +1,49 @@
+-- demo_http.truck — requests-style HTTP with std/http + std/web
+--
+-- Plain HTTP runs over raw sockets (std/http); https:// is dispatched to
+-- libcurl through std/web. Run: ./demo_http [url]
+import "std/http.truck"
+import "std/web.truck"
+import "std/io.truck"
+import "std/str.truck"
+import "std/sys.truck"
+
+ship main(need argc: int32, need argv: ptr<ptr<byte>>) -> int {
+  cargo url: str = "http://example.com/"
+  seal a1: str = dispatch arg(argc, argv, 1)
+  check ALL {
+    "custom url": a1.len > 0
+    passed {
+      url = a1
+    }
+  }
+
+  seal r: HttpResp = dispatch web_get(url)
+  dispatch report("GET ")
+  dispatch report(url)
+  dispatch report(" -> ")
+  dispatch print_int(r.status)
+  dispatch report(" (")
+  dispatch print_int(r.body.len)
+  dispatch report(" bytes via ")
+  dispatch report(r.via)
+  dispatch report(")\n")
+
+  seal ct: str = dispatch resp_header(r, "content-type")
+  check ALL {
+    "no content type": ct.len == 0
+    failed {
+      dispatch report("content-type: ")
+      dispatch report(ct)
+      dispatch report("\n")
+    }
+  }
+  dispatch str_drop(ct)
+
+  seal head: str = dispatch str_slice(r.body, 0, 200)
+  dispatch report("--- body head ---\n")
+  dispatch report(head)
+  dispatch report("\n---\n")
+  dispatch net_resp_drop(r)
+  deliver 0
+}

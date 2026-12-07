@@ -1,0 +1,339 @@
+-- std/sdl2.truck — SDL2 graphics bindings
+--
+-- Wraps the SDL2 C API (link with -lSDL2) in Logistics-friendly ships.
+-- Externs keep their exact SDL2 names for power users; the sdl_* wrappers
+-- below are the recommended entry points:
+--
+--   cargo ctx: SdlWin = dispatch sdl_open("demo", 640, 480)
+--   dispatch sdl_color(ctx, 20, 24, 46)
+--   dispatch sdl_clear(ctx)
+--   dispatch sdl_fill(ctx, 100, 80, 64, 64)
+--   dispatch sdl_present(ctx)
+--   check ALL { "sdl_quit_requested()": dispatch sdl_quit_requested() passed { ... } }
+--
+-- All drawing goes through SDL_Renderer. Record layouts (SdlRect, SdlEvent,
+-- SdlSurface) match the SDL2 x86-64 C ABI field for field.
+
+import "str.truck"
+
+-- init flags
+seal SDL_INIT_TIMER: int = 1
+seal SDL_INIT_AUDIO: int = 16
+seal SDL_INIT_VIDEO: int = 32
+seal SDL_INIT_JOYSTICK: int = 512
+seal SDL_INIT_HAPTIC: int = 4096
+seal SDL_INIT_GAMECONTROLLER: int = 8192
+seal SDL_INIT_EVENTS: int = 16384
+seal SDL_INIT_EVERYTHING: int = 62001
+
+-- window flags
+seal SDL_WINDOW_FULLSCREEN: int = 1
+seal SDL_WINDOW_SHOWN: int = 4
+seal SDL_WINDOW_HIDDEN: int = 8
+seal SDL_WINDOW_RESIZABLE: int = 32
+seal SDL_WINDOWPOS_CENTERED: int = 805306368
+
+-- renderer flags
+seal SDL_RENDERER_SOFTWARE: int = 1
+seal SDL_RENDERER_ACCELERATED: int = 2
+seal SDL_RENDERER_PRESENTVSYNC: int = 4
+
+-- event types
+seal SDL_EVENT_QUIT: int = 256
+seal SDL_EVENT_KEYDOWN: int = 768
+seal SDL_EVENT_KEYUP: int = 769
+seal SDL_EVENT_MOUSEBUTTONDOWN: int = 1025
+seal SDL_EVENT_MOUSEBUTTONUP: int = 1026
+seal SDL_EVENT_MOUSEMOTION: int = 1024
+
+-- misc
+seal SDL_SCANCODE_ESCAPE: int = 41
+
+extern ship SDL_Init(need flags: int32) -> int32
+extern ship SDL_Quit() -> void
+extern ship SDL_GetError() -> ptr<byte>
+extern ship SDL_GetCurrentVideoDriver() -> ptr<byte>
+extern ship SDL_CreateWindow(need title: ptr<byte>, need x: int32, need y: int32, need w: int32, need h: int32, need flags: int32) -> ptr<byte>
+extern ship SDL_DestroyWindow(need w: ptr<byte>) -> void
+extern ship SDL_CreateRenderer(need win: ptr<byte>, need index: int32, need flags: int32) -> ptr<byte>
+extern ship SDL_DestroyRenderer(need r: ptr<byte>) -> void
+extern ship SDL_SetRenderDrawColor(need r: ptr<byte>, need red: int32, need green: int32, need blue: int32, need alpha: int32) -> int32
+extern ship SDL_RenderClear(need r: ptr<byte>) -> int32
+extern ship SDL_RenderDrawPoint(need r: ptr<byte>, need x: int32, need y: int32) -> int32
+extern ship SDL_RenderDrawLine(need r: ptr<byte>, need x1: int32, need y1: int32, need x2: int32, need y2: int32) -> int32
+extern ship SDL_RenderDrawRect(need r: ptr<byte>, need rect: ptr<SdlRect>) -> int32
+extern ship SDL_RenderFillRect(need r: ptr<byte>, need rect: ptr<SdlRect>) -> int32
+extern ship SDL_RenderPresent(need r: ptr<byte>) -> int32
+extern ship SDL_PollEvent(need ev: ptr<byte>) -> int
+extern ship SDL_GetKeyboardState(need numkeys: ptr<int32>) -> ptr<byte>
+extern ship SDL_GetTicks() -> int32
+extern ship SDL_Delay(need ms: int32) -> void
+extern ship SDL_GetWindowSurface(need win: ptr<byte>) -> ptr<byte>
+extern ship SDL_GetWindowPixelFormat(need win: ptr<byte>) -> int32
+extern ship SDL_RenderReadPixels(need r: ptr<byte>, need rect: ptr<SdlRect>, need format: int32, need pixels: ptr<byte>, need pitch: int32) -> int32
+extern ship SDL_UpdateWindowSurface(need win: ptr<byte>) -> int32
+
+-- SDL_Rect (matches C ABI: 4 x int32)
+record SdlRect {
+  x: int32,
+  y: int32,
+  w: int32,
+  h: int32
+}
+
+-- SDL_Event is a 56-byte union; only the leading Uint32 type tag is exposed.
+record SdlEvent {
+  etype: int32,
+  pad: int,
+  pad2: int,
+  pad3: int,
+  pad4: int,
+  pad5: int,
+  pad6: int,
+  pad7: int
+}
+
+-- SDL_Surface prefix (SDL2 x86-64): flags@0, format@8, w@16, h@20, pitch@24, pixels@32
+record SdlSurface {
+  flags: int32,
+  pad0: int32,
+  fmt: ptr<byte>,
+  w: int32,
+  h: int32,
+  pitch: int32,
+  pad1: int32,
+  pixels: ptr<byte>
+}
+
+-- a window + renderer pair, owned by the caller
+record SdlWin {
+  win: ptr<byte>,
+  ren: ptr<byte>,
+  w: int,
+  h: int
+}
+
+-- Initialize SDL subsystems (OR together the SDL_INIT_* constants).
+-- Returns 0 on success.
+ship sdl_init(need flags: int) -> int32 {
+  deliver dispatch SDL_Init(convert int32(flags))
+}
+
+-- Shut SDL down.
+ship sdl_quit() -> void {
+  dispatch SDL_Quit()
+  deliver
+}
+
+-- The last SDL error as a str ("" when none).
+ship sdl_error() -> str {
+  seal p: ptr<byte> = dispatch SDL_GetError()
+  check ALL {
+    "p == nowhere": p == nowhere
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  deliver dispatch str_from_cstr(p)
+}
+
+-- The active video driver name ("dummy" under SDL_VIDEODRIVER=dummy,
+-- "x11"/"wayland" on a desktop, "" before video init).
+ship sdl_video_driver() -> str {
+  seal p: ptr<byte> = dispatch SDL_GetCurrentVideoDriver()
+  check ALL {
+    "p == nowhere": p == nowhere
+    passed {
+      deliver str { ptr = nowhere, len = 0 }
+    }
+  }
+  deliver dispatch str_from_cstr(p)
+}
+
+-- Create a window and a renderer for it. Tries an accelerated renderer
+-- first and falls back to the software renderer (always available, also
+-- under the dummy video driver). Never fails silently: call sdl_error()
+-- when ctx.win is nowhere.
+ship sdl_open(need title: str, need w: int, need h: int) -> SdlWin {
+  seal t: ptr<byte> = dispatch str_to_cstr(title)
+  seal win: ptr<byte> = dispatch SDL_CreateWindow(t, convert int32(SDL_WINDOWPOS_CENTERED), convert int32(SDL_WINDOWPOS_CENTERED), convert int32(w), convert int32(h), convert int32(SDL_WINDOW_SHOWN))
+  drop t
+  deliver SdlWin { win = win, ren = nowhere, w = w, h = h }
+}
+
+-- Create the renderer for a window opened with sdl_open: accelerated when
+-- possible, software otherwise. Returns 0 on success.
+ship sdl_renderer(need ctx: ptr<SdlWin>, need vsync: int) -> int32 {
+  cargo flags: int = SDL_RENDERER_ACCELERATED
+  check ALL {
+    "vsync == 1": vsync == 1
+    passed {
+      flags = SDL_RENDERER_ACCELERATED + SDL_RENDERER_PRESENTVSYNC
+    }
+  }
+  seal ren: ptr<byte> = dispatch SDL_CreateRenderer(ctx^.win, convert int32(-1), convert int32(flags))
+  check ALL {
+    "ren != nowhere": ren != nowhere
+    passed {
+      ctx^.ren = ren
+      deliver convert int32(0)
+    }
+  }
+  seal sw: ptr<byte> = dispatch SDL_CreateRenderer(ctx^.win, convert int32(-1), convert int32(SDL_RENDERER_SOFTWARE))
+  check ALL {
+    "sw == nowhere": sw == nowhere
+    passed {
+      deliver convert int32(-1)
+    }
+  }
+  ctx^.ren = sw
+  deliver convert int32(0)
+}
+
+-- Destroy renderer and window.
+ship sdl_close(need ctx: SdlWin) -> void {
+  check ALL {
+    "ctx.ren != nowhere": ctx.ren != nowhere
+    passed {
+      dispatch SDL_DestroyRenderer(ctx.ren)
+    }
+  }
+  check ALL {
+    "ctx.win != nowhere": ctx.win != nowhere
+    passed {
+      dispatch SDL_DestroyWindow(ctx.win)
+    }
+  }
+  deliver
+}
+
+-- Set the draw color used by subsequent drawing (0-255 per channel).
+ship sdl_color(need ctx: SdlWin, need r: int, need g: int, need b: int) -> void {
+  dispatch SDL_SetRenderDrawColor(ctx.ren, convert int32(r), convert int32(g), convert int32(b), convert int32(255))
+  deliver
+}
+
+-- Fill the whole render target with the current draw color.
+ship sdl_clear(need ctx: SdlWin) -> void {
+  dispatch SDL_RenderClear(ctx.ren)
+  deliver
+}
+
+-- Draw a single pixel.
+ship sdl_pixel(need ctx: SdlWin, need x: int, need y: int) -> void {
+  dispatch SDL_RenderDrawPoint(ctx.ren, convert int32(x), convert int32(y))
+  deliver
+}
+
+-- Draw a line.
+ship sdl_line(need ctx: SdlWin, need x1: int, need y1: int, need x2: int, need y2: int) -> void {
+  dispatch SDL_RenderDrawLine(ctx.ren, convert int32(x1), convert int32(y1), convert int32(x2), convert int32(y2))
+  deliver
+}
+
+-- Draw a one-pixel-wide rectangle outline.
+ship sdl_rect(need ctx: SdlWin, need x: int, need y: int, need w: int, need h: int) -> void {
+  cargo r: SdlRect = SdlRect { x = convert int32(x), y = convert int32(y), w = convert int32(w), h = convert int32(h) }
+  dispatch SDL_RenderDrawRect(ctx.ren, addr r)
+  deliver
+}
+
+-- Draw a filled rectangle.
+ship sdl_fill(need ctx: SdlWin, need x: int, need y: int, need w: int, need h: int) -> void {
+  cargo r: SdlRect = SdlRect { x = convert int32(x), y = convert int32(y), w = convert int32(w), h = convert int32(h) }
+  dispatch SDL_RenderFillRect(ctx.ren, addr r)
+  deliver
+}
+
+-- Show the current frame.
+ship sdl_present(need ctx: SdlWin) -> void {
+  dispatch SDL_RenderPresent(ctx.ren)
+  deliver
+}
+
+-- True when a QUIT event is pending (window closed). Drains the event queue.
+ship sdl_quit_requested() -> bool {
+  cargo ev: slice<byte> = make byte[64]
+  cargo quit: int = 0
+  cargo going: int = 1
+  until going == 0 {
+    seal n: int = dispatch SDL_PollEvent(ev.ptr)
+    check ALL {
+      "n == 0": n == 0
+      passed {
+        going = 0
+      }
+    }
+    check ALL {
+      "going == 1": going == 1
+      passed {
+        seal evp: ptr<SdlEvent> = convert ptr<SdlEvent>(ev.ptr)
+        check ALL {
+          "evp^.etype == SDL_EVENT_QUIT": convert int(evp^.etype) == SDL_EVENT_QUIT
+          passed {
+            quit = 1
+            going = 0
+          }
+        }
+      }
+    }
+  }
+  drop ev
+  check ALL {
+    "quit == 1": quit == 1
+    passed {
+      deliver true
+    }
+  }
+  deliver false
+}
+
+-- True while the given keyboard scancode is held (SDL scancode numbers,
+-- e.g. SDL_SCANCODE_ESCAPE). Call after sdl_quit_requested() so the key
+-- states are fresh.
+ship sdl_key_down(need sc: int) -> bool {
+  seal ks: ptr<byte> = dispatch SDL_GetKeyboardState(nowhere)
+  check ALL {
+    "ks == nowhere": ks == nowhere
+    passed {
+      deliver false
+    }
+  }
+  check ALL {
+    "key held": convert int(ks[sc]) != 0
+    passed {
+      deliver true
+    }
+  }
+  deliver false
+}
+
+-- Milliseconds since SDL_Init.
+ship sdl_ticks() -> int {
+  deliver convert int(dispatch SDL_GetTicks())
+}
+
+-- Sleep for ms milliseconds.
+ship sdl_delay(need ms: int) -> void {
+  dispatch SDL_Delay(convert int32(ms))
+  deliver
+}
+
+-- The window surface (valid when drawing with the software renderer or the
+-- 2D surface API). Read pixels through s^.pixels / s^.pitch.
+ship sdl_surface(need ctx: SdlWin) -> ptr<SdlSurface> {
+  seal s: ptr<byte> = dispatch SDL_GetWindowSurface(ctx.win)
+  check ALL {
+    "s == nowhere": s == nowhere
+    passed {
+      deliver nowhere
+    }
+  }
+  deliver convert ptr<SdlSurface>(s)
+}
+
+-- Push the window surface to the screen (surface drawing mode).
+ship sdl_update_window(need ctx: SdlWin) -> void {
+  dispatch SDL_UpdateWindowSurface(ctx.win)
+  deliver
+}

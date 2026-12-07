@@ -1,0 +1,189 @@
+-- tests/numerics/tensor_basic.truck — storage, views, dtype accessors
+import "../../std/io.truck"
+import "../../std/numerics/tensor.truck"
+
+cargo fails: int = 0
+
+ship expect_true(need name: str, need ok: bool) -> void {
+  check ALL {
+    "expected true": not ok
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship nearf(need name: str, need got: float, need wnt: float, need tol: float) -> void {
+  seal d: float = dispatch math_abs(got - wnt)
+  check ALL {
+    "within tolerance": d > tol
+    passed {
+      dispatch report("FAIL ")
+      dispatch report(name)
+      dispatch report("\n")
+      fails = fails + 1
+    }
+  }
+  deliver
+}
+
+ship main() -> int {
+  dispatch report("m1\n")
+  -- owned zeroed tensor
+  cargo t: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr t, TEN_F64, 6)
+  dispatch report("m2\n")
+  dispatch expect_true("owns storage", t.owns == 1)
+  dispatch expect_true("rank 1", t.rank == 1)
+  dispatch nearf("zeroed", dispatch ten_get_f64(addr t, 3), 0.0, 0.0)
+  dispatch ten_set_f64(addr t, 0, 1.5)
+  dispatch ten_set_f64(addr t, 5, 0.0 - 2.25)
+  dispatch nearf("get f64", dispatch ten_get_f64(addr t, 0), 1.5, 0.0)
+  dispatch nearf("get f64 neg", dispatch ten_get_f64(addr t, 5), 0.0 - 2.25, 0.0)
+
+  -- contiguous checks and reshape views (zero copy)
+  dispatch expect_true("contiguous", dispatch ten_contiguous(addr t))
+  dispatch report("m3\n")
+  cargo v2: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_view2(addr t, 2, 3, addr v2)
+  dispatch report("m4\n")
+  dispatch expect_true("view not owning", v2.owns == 0)
+  dispatch nearf("view2 offset", dispatch ten_get2_f64(addr v2, 1, 2), 0.0 - 2.25, 0.0)
+  dispatch ten_set2_f64(addr v2, 1, 2, 9.0)
+  dispatch nearf("view writes storage", dispatch ten_get_f64(addr t, 5), 9.0, 0.0)
+
+  -- transpose view of the 2x3
+  dispatch report("m5\n")
+  cargo vt: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_transpose2(addr v2, addr vt)
+  dispatch report("m6\n")
+  dispatch nearf("transpose shape", convert float(vt.dims[0]), 3.0, 0.0)
+  dispatch nearf("transpose read", dispatch ten_get2_f64(addr vt, 2, 1), 9.0, 0.0)
+
+  -- slice a dimension: rows [1,2) of the 2x3 view
+  dispatch report("m7\n")
+  cargo vs: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_slice_dim(addr v2, 0, 1, 2, addr vs)
+  dispatch report("m8\n")
+  dispatch nearf("sliced dim size", convert float(dispatch ten_dim(addr vs, 0)), 1.0, 0.0)
+  dispatch nearf("sliced read", dispatch ten_get2_f64(addr vs, 0, 0), dispatch ten_get2_f64(addr v2, 1, 0), 0.0)
+
+  -- broadcast view: make a 1x3, broadcast dim 0 to 4 (stride 0)
+  dispatch report("m9\n")
+  cargo b3: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr b3, TEN_F64, 3)
+  dispatch report("m10\n")
+  dispatch ten_set_f64(addr b3, 1, 7.0)
+  cargo b2: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_view2(addr b3, 1, 3, addr b2)
+  dispatch report("m11\n")
+  cargo bb: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_broadcast(addr b2, 0, 4, addr bb)
+  dispatch report("m12\n")
+  dispatch nearf("broadcast size", convert float(dispatch ten_dim(addr bb, 0)), 4.0, 0.0)
+  dispatch report("m13\n")
+  dispatch nearf("broadcast stride 0", convert float(dispatch ten_stride(addr bb, 0)), 0.0, 0.0)
+  dispatch report("m14\n")
+  dispatch nearf("broadcast reads same", dispatch ten_get2_f64(addr bb, 0, 1), 7.0, 0.0)
+  dispatch report("m15\n")
+  dispatch nearf("broadcast reads same 2", dispatch ten_get2_f64(addr bb, 3, 1), 7.0, 0.0)
+  dispatch report("m16\n")
+
+  -- materialize a transposed view into contiguous storage
+  cargo src: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr src, TEN_F64, 6)
+  cargo s2: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_view2(addr src, 2, 3, addr s2)
+  cargo i: int = 0
+  until i >= 6 {
+    dispatch ten_set_f64(addr src, i, convert float(i + 1))
+    i = i + 1
+  }
+  cargo tr: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_transpose2(addr s2, addr tr)
+  cargo mat: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_materialize(addr tr, addr mat)
+  dispatch expect_true("materialized owns", mat.owns == 1)
+  dispatch expect_true("materialized contiguous", dispatch ten_contiguous(addr mat))
+  dispatch nearf("materialized [0,0]", dispatch ten_get2_f64(addr mat, 0, 0), 1.0, 0.0)
+  dispatch nearf("materialized [2,1]", dispatch ten_get2_f64(addr mat, 2, 1), 6.0, 0.0)
+  dispatch ten_release(addr mat)
+  dispatch expect_true("released", mat.owns == 0)
+
+  -- dtypes: f32 / i32 / i8 / u8
+  cargo f32t: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr f32t, TEN_F32, 4)
+  dispatch ten_set_f32(addr f32t, 2, 0.25)
+  dispatch nearf("f32 roundtrip", convert float(dispatch ten_get_f32(addr f32t, 2)), 0.25, 0.0)
+  cargo i32t: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr i32t, TEN_I32, 4)
+  dispatch ten_set_i32(addr i32t, 1, convert int32(-42))
+  dispatch expect_true("i32 roundtrip", convert int(dispatch ten_get_i32(addr i32t, 1)) == (-42))
+  cargo i8t: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr i8t, TEN_I8, 4)
+  dispatch ten_set_i8(addr i8t, 0, convert int8(-128))
+  dispatch expect_true("i8 roundtrip", convert int(dispatch ten_get_i8(addr i8t, 0)) == (-128))
+  cargo u8t: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr u8t, TEN_U8, 4)
+  dispatch ten_set_u8(addr u8t, 3, 255)
+  dispatch expect_true("u8 roundtrip", convert int(dispatch ten_get_u8(addr u8t, 3)) == 255)
+  dispatch expect_true("itemsize f64", dispatch ten_itemsize(TEN_F64) == 8)
+  dispatch expect_true("itemsize u8", dispatch ten_itemsize(TEN_U8) == 1)
+
+  -- borrow views over slices
+  cargo xs: slice<float> = make float[4]
+  xs[2] = 3.5
+  cargo tv: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_from_f64(addr tv, xs)
+  dispatch expect_true("borrow view", tv.owns == 0)
+  dispatch nearf("slice-backed view", dispatch ten_get_f64(addr tv, 2), 3.5, 0.0)
+  dispatch ten_release(addr tv)   -- no-op for a view: the view stays usable
+  dispatch nearf("view alive after release", dispatch ten_get_f64(addr tv, 2), 3.5, 0.0)
+  dispatch nearf("slice still alive", xs[2], 3.5, 0.0)
+
+  -- clone of a borrowed view is an owned contiguous copy
+  cargo cp: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_clone(addr tv, addr cp)
+  dispatch expect_true("clone owns", cp.owns == 1)
+  dispatch nearf("clone content", dispatch ten_get_f64(addr cp, 2), 3.5, 0.0)
+  dispatch ten_release(addr cp)
+
+  -- element offset arithmetic (row-major 6x2)
+  cargo t3: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_new(addr t3, TEN_F64, 12)
+  cargo r23: Tensor = Tensor { data = nowhere, dims = [0, 0, 0, 0], strides = [1, 0, 0, 0], rank = 1, dtype = TEN_F64, nelem = 0, owns = 0 }
+  dispatch ten_view2(addr t3, 6, 2, addr r23)
+  check ALL {
+    "view3 rank": r23.rank != 2
+    passed {
+      dispatch report("FAIL view2 rank\n")
+      fails = fails + 1
+    }
+  }
+  dispatch nearf("offset [3,1]", convert float(dispatch ten_offset(addr r23, 3, 1, 0, 0)), 7.0, 0.0)
+
+  dispatch ten_release(addr t)
+  dispatch ten_release(addr b3)
+  dispatch ten_release(addr src)
+  dispatch ten_release(addr f32t)
+  dispatch ten_release(addr i32t)
+  dispatch ten_release(addr i8t)
+  dispatch ten_release(addr u8t)
+  dispatch ten_release(addr t3)
+  dispatch ten_release(addr mat)
+  dispatch ten_release(addr cp)
+
+  check ALL {
+    "failures": fails > 0
+    passed {
+      dispatch report("tensor_basic: FAILED\n")
+      deliver 1
+    }
+  }
+  dispatch report("all ok\n")
+  deliver 0
+}

@@ -1,0 +1,4 @@
+-- E020: wrong 'main' form
+ship main() -> str {
+  deliver "x"
+}

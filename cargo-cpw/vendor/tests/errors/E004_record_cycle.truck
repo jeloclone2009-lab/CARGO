@@ -1,0 +1,11 @@
+-- E004: record contains itself by value (A <-> B cycle)
+record A {
+  b: B
+}
+
+record B {
+  a: A
+}
+
+ship main() -> void {
+}

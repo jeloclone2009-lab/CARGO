@@ -1,0 +1,7 @@
+ship main() -> int {
+  cargo x: int = 1
+  check ALL {
+    "x": x
+  }
+  deliver 0
+}
