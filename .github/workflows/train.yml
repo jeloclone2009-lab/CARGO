@@ -1,55 +1,42 @@
-# CARGO is a CPU-only model. Standard GitHub-hosted runners are sufficient;
-# a GPU runner would not accelerate the current implementation.
-name: CARGO training
+name: CARGO 5M training
 
 on:
   workflow_dispatch:
     inputs:
-      steps:
-        description: "Training steps for this run (60,000 is about 4.2 h at the measured rate)"
-        type: choice
-        required: true
-        default: "60000"
-        options:
-          - "20000"
-          - "40000"
-          - "60000"
       books:
-        description: "Maximum Gutenberg text files to keep in the corpus"
+        description: Maximum Gutenberg books
         type: choice
         required: true
         default: "1000"
-        options:
-          - "250"
-          - "500"
-          - "1000"
+        options: ["250", "500", "1000"]
       target_mb:
-        description: "Maximum raw Gutenberg corpus size in MiB"
+        description: Maximum raw corpus size in MiB
         type: choice
         required: true
         default: "256"
-        options:
-          - "64"
-          - "128"
-          - "256"
+        options: ["64", "128", "256"]
       prompt:
-        description: "Prompt used for the final sample"
+        description: Final sample prompt
         type: string
         required: false
         default: "The "
+      previous_run_id:
+        description: Internal checkpoint handoff
+        type: string
+        required: false
+        default: ""
+
   push:
     branches: [main]
     paths:
       - "src/**"
       - "vendor/**"
       - "tests/**"
-      - "scripts/build_corpus.py"
-      - ".github/workflows/train.yml"
 
 permissions:
   contents: read
+  actions: write
 
-# Never let two runs write competing checkpoints at the same time.
 concurrency:
   group: cargo-training
   cancel-in-progress: false
@@ -57,102 +44,221 @@ concurrency:
 jobs:
   train:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350 # hosted GitHub jobs have a six-hour hard limit
+    timeout-minutes: 350
+    outputs:
+      checkpoint_step: ${{ steps.train_model.outputs.checkpoint_step }}
     env:
-      CARGO_STEPS: ${{ github.event.inputs.steps || '60000' }}
-      CARGO_BOOKS: ${{ github.event.inputs.books || '1000' }}
-      CARGO_TARGET_MB: ${{ github.event.inputs.target_mb || '256' }}
-      CARGO_PROMPT: ${{ github.event.inputs.prompt || 'The ' }}
+      CARGO_BOOKS: ${{ inputs.books || '1000' }}
+      CARGO_TARGET_MB: ${{ inputs.target_mb || '256' }}
+      CARGO_PROMPT: ${{ inputs.prompt || 'The ' }}
+      CARGO_PREVIOUS_RUN_ID: ${{ inputs.previous_run_id || '' }}
 
     steps:
       - name: Check out CARGO
         uses: actions/checkout@v4
 
-      - name: Install the Logistics compiler toolchain
+      - name: Install compiler toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends llvm-dev clang python3
 
-      # Cache the checkpoint, tokenized data, and downloaded public-domain text.
-      # A unique key is needed because Actions cache entries are immutable.
-      - name: Restore training state and corpus
+      - name: Restore corpus and tokenized data
         uses: actions/cache@v4
         with:
           path: |
-            build/cargo-model.bin
             build/corpus.ids
             data/raw/
             data/corpus_big.txt
             data/gutenberg_manifest.csv
-          key: cargo-state-${{ runner.os }}-${{ github.run_id }}
+          key: cargo-corpus-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            cargo-state-${{ runner.os }}-
+            cargo-corpus-${{ runner.os }}-
 
-      - name: Restore the bundled seed checkpoint when the cache is cold
+      - name: Download previous 5M checkpoint
+        if: ${{ inputs.previous_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-checkpoint
+          path: build
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify exact 5M architecture
         run: |
-          if [ ! -s build/cargo-model.bin ] && [ -s seed/cargo-model.bin ]; then
-            mkdir -p build
-            cp seed/cargo-model.bin build/cargo-model.bin
-            echo "Restored the bundled 5,000-step CARGO checkpoint"
+          python3 - <<'PY'
+          V, D, E, F, M, S = 2300, 64, 292, 397, 495, 418
+          params = (
+              V*E
+              + 2*F*E + 4*F*F + 2*F
+              + 2*M*F + 2*M*M + 2*M
+              + 2*S*M + 2*S*S + 2*S*D + 2*S
+              + S*F + S*M + S*S + S*D + S
+              + V*S + V + S + 1
+              + D*M + D*S
+              + F*S + F
+          )
+          print("Model parameters:", params)
+          assert params == 5_000_000, f"Expected 5M, got {params}"
+          PY
+
+      - name: Prepare or reuse corpus
+        run: |
+          set -uo pipefail
+          mkdir -p build data/raw
+
+          if [ ! -s data/corpus_big.txt ]; then
+            python3 scripts/build_corpus.py \
+              --max-books "$CARGO_BOOKS" \
+              --target-mb "$CARGO_TARGET_MB" \
+              --max-author-death 1950 \
+              --delay 1.0 || echo "Corpus builder failed; checking available data."
+
+            if [ ! -s data/corpus_big.txt ]; then
+              if [ -s data/corpus.txt ]; then
+                cp data/corpus.txt data/corpus_big.txt
+              else
+                python3 scripts/build_corpus.py \
+                  --skip-download \
+                  --max-books "$CARGO_BOOKS" \
+                  --target-mb "$CARGO_TARGET_MB" || true
+              fi
+            fi
+          else
+            echo "Reusing cached corpus."
           fi
 
-      - name: Expand the English corpus
-        run: |
-          set -euo pipefail
-          python3 scripts/build_corpus.py \
-            --max-books "$CARGO_BOOKS" \
-            --target-mb "$CARGO_TARGET_MB" \
-            --max-author-death 1950 \
-            --delay 1.0 2>&1 | tee corpus-build.log
           test -s data/corpus_big.txt
           du -h data/corpus_big.txt
 
-      - name: Rebuild the Logistics compiler
+      - name: Rebuild Logistics compiler
         run: |
           cd vendor
           ./build.sh
 
-      - name: Build CARGO and run all test suites
+      - name: Build CARGO and run tests
         run: ./run_tests.sh
 
-      - name: Resume and train CARGO
+      - name: Resume and train the 5M model
+        id: train_model
         run: |
           set -euo pipefail
-          ARGS=(
-            --corpus data/corpus_big.txt
-            --vocab data/bpe.tok
-            --embed 104 --fast 136 --med 168 --slow 144
-            --steps "$CARGO_STEPS"
-            --seq-len 48 --batch 2 --lr-milli 1
-            --ckpt-every 1000
-            --out build/cargo-model.bin
-            --ids-cache build/corpus.ids
-          )
-          if [ -s build/cargo-model.bin ]; then
-            echo "Resuming from build/cargo-model.bin"
-            ARGS+=(--init build/cargo-model.bin)
+          MODEL=build/cargo-model-5m.bin
+          mkdir -p build
+
+          CURRENT_STEP=0
+          if [ -s "$MODEL" ]; then
+            INFO=$(./build/cargo info --model "$MODEL")
+            PARAMS=$(printf '%s\n' "$INFO" | awk '/parameters/{print $2; exit}')
+            CURRENT_STEP=$(printf '%s\n' "$INFO" | awk '/checkpoint step/{print $3; exit}')
+            [ "$PARAMS" = "5000000" ] || {
+              echo "Checkpoint architecture mismatch: $PARAMS parameters"
+              exit 1
+            }
+            CURRENT_STEP=${CURRENT_STEP:-0}
+            echo "Resuming 5M checkpoint at step $CURRENT_STEP"
           else
-            echo "No checkpoint found; starting a fresh model"
+            echo "Starting a fresh 5M model. The old 1M checkpoint will not be loaded."
           fi
-          stdbuf -oL ./build/cargo train "${ARGS[@]}" 2>&1 | tee train.log
 
-      - name: Generate a sample
-        run: |
-          ./build/cargo generate \
-            --model build/cargo-model.bin \
-            --prompt "$CARGO_PROMPT" \
-            --max 200 | tee sample.txt
+          if [ "$CURRENT_STEP" -lt 100000 ]; then
+            ARGS=(
+              --corpus data/corpus_big.txt
+              --vocab data/bpe.tok
+              --embed 292 --fast 397 --med 495 --slow 418
+              --steps 5000
+              --seq-len 48 --batch 2 --lr-milli 1
+              --ckpt-every 5000
+              --out "$MODEL"
+              --ids-cache build/corpus.ids
+            )
 
-      - name: Upload the model and training records
+            if [ -s "$MODEL" ]; then
+              ARGS+=(--init "$MODEL")
+            fi
+
+            stdbuf -oL ./build/cargo train "${ARGS[@]}" 2>&1 | tee train.log
+          fi
+
+          INFO=$(./build/cargo info --model "$MODEL")
+          PARAMS=$(printf '%s\n' "$INFO" | awk '/parameters/{print $2; exit}')
+          STEP=$(printf '%s\n' "$INFO" | awk '/checkpoint step/{print $3; exit}')
+          [ "$PARAMS" = "5000000" ] || exit 1
+          [ -n "$STEP" ] || {
+            echo "Could not read checkpoint step."
+            exit 1
+          }
+
+          echo "checkpoint_step=$STEP" >> "$GITHUB_OUTPUT"
+          echo "Checkpoint now at step $STEP"
+
+          if [ "$STEP" -ge 100000 ]; then
+            ./build/cargo generate \
+              --model "$MODEL" \
+              --prompt "$CARGO_PROMPT" \
+              --max 200 | tee sample.txt
+          fi
+
+      - name: Upload checkpoint for the next job
+        if: always() && hashFiles('build/cargo-model-5m.bin') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-checkpoint
+          path: build/cargo-model-5m.bin
+          retention-days: 7
+
+      - name: Upload training records
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cargo-training-${{ github.run_number }}
           path: |
-            build/cargo-model.bin
             train.log
             sample.txt
-            corpus-build.log
             data/gutenberg_manifest.csv
           if-no-files-found: warn
           retention-days: 7
+
+  continue_training:
+    needs: train
+    if: success()
+    runs-on: ubuntu-24.04
+    env:
+      BOOKS: ${{ inputs.books || '1000' }}
+      TARGET_MB: ${{ inputs.target_mb || '256' }}
+      PROMPT: ${{ inputs.prompt || 'The ' }}
+      STEP: ${{ needs.train.outputs.checkpoint_step }}
+    steps:
+      - name: Queue the next 5,000-step training job
+        run: |
+          set -euo pipefail
+          echo "Completed checkpoint step: $STEP"
+
+          if [ "$STEP" -lt 100000 ]; then
+            BODY=$(jq -n \
+              --arg run "$GITHUB_RUN_ID" \
+              --arg books "$BOOKS" \
+              --arg mb "$TARGET_MB" \
+              --arg prompt "$PROMPT" \
+              '{
+                ref: "main",
+                inputs: {
+                  previous_run_id: $run,
+                  books: $books,
+                  target_mb: $mb,
+                  prompt: $prompt
+                }
+              }')
+
+            curl --fail-with-body -sS \
+              -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/train.yml/dispatches" \
+              -d "$BODY"
+
+            echo "Next training job queued."
+          else
+            echo "CARGO reached 100,000 training steps."
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

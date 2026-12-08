@@ -161,26 +161,26 @@ def load_existing_manifest() -> dict[int, dict[str, str]]:
     return known
 
 
+
 def download_seed_books(args: argparse.Namespace) -> dict[int, dict[str, str]]:
-    """Ensure the original 14-book starter set exists on a fresh runner."""
+    """Download seed books; stop at the first failure."""
     RAW.mkdir(parents=True, exist_ok=True)
     manifest = load_existing_manifest()
+
     for book_id, title in SEED_BOOKS.items():
         destination = RAW / f"pg{book_id}.txt"
         if destination.exists() or len(raw_book_files()) >= args.max_books:
             continue
+
         url = f"{MIRROR_ROOT}/cache/epub/{book_id}/pg{book_id}.txt"
         if args.delay > 0:
             time.sleep(args.delay)
-        try:
-            body = request_bytes(url, timeout=90)
-        except RuntimeError as exc:
-            print(f"seed {book_id} unavailable: {exc}", file=sys.stderr, flush=True)
-            continue
+
+        body = request_bytes(url, timeout=90, retries=1)
         probe = body[:512].lstrip().lower()
         if len(body) < 1024 or probe.startswith((b"<!doctype html", b"<html")):
-            print(f"seed {book_id} unavailable: response is not a text file", flush=True)
-            continue
+            raise RuntimeError(f"seed {book_id} returned unusable text")
+
         destination.write_bytes(body)
         manifest[book_id] = {
             "id": str(book_id),
@@ -190,42 +190,40 @@ def download_seed_books(args: argparse.Namespace) -> dict[int, dict[str, str]]:
             "source": url,
         }
         print(f"seed {book_id}: {title} ({len(body):,} bytes)", flush=True)
+
     return manifest
 
 
 def download_more(args: argparse.Namespace) -> dict[int, dict[str, str]]:
-    """Download until the raw-text count or byte target is reached."""
+    """Download books; stop immediately when a download or catalog request fails."""
     RAW.mkdir(parents=True, exist_ok=True)
     manifest = load_existing_manifest()
-    known_files = {int(path.stem[2:]): path for path in raw_book_files()}
-    total_bytes = sum(path.stat().st_size for path in known_files.values())
+    known_files = {int(p.stem[2:]): p for p in raw_book_files()}
+    total_bytes = sum(p.stat().st_size for p in known_files.values())
 
     print(
-        f"cached books: {len(known_files):,}; raw text: {total_bytes / (1024 * 1024):.1f} MiB",
+        f"cached books: {len(known_files):,}; "
+        f"raw text: {total_bytes / (1024 * 1024):.1f} MiB",
         flush=True,
     )
 
     if args.skip_download:
-        print("download disabled (--skip-download)", flush=True)
+        print("download disabled; using cached texts", flush=True)
         return manifest
 
     if len(known_files) >= args.max_books or total_bytes >= args.target_mb * 1024 * 1024:
         print("dataset target already reached; reusing cached texts", flush=True)
         return manifest
 
-    next_url: str | None = CATALOG_URL
+    next_url = CATALOG_URL
     page_count = 0
     newly_downloaded = 0
-    failed_downloads = 0
 
     while next_url and page_count < args.max_catalog_pages:
-        payload = json.loads(request_bytes(next_url).decode("utf-8"))
+        payload = json.loads(request_bytes(next_url, retries=1).decode("utf-8"))
         page_count += 1
-        results = payload.get("results") or []
-        if not results:
-            break
 
-        for book in results:
+        for book in payload.get("results") or []:
             if len(known_files) >= args.max_books:
                 break
             if total_bytes >= args.target_mb * 1024 * 1024:
@@ -243,20 +241,11 @@ def download_more(args: argparse.Namespace) -> dict[int, dict[str, str]]:
 
             if args.delay > 0:
                 time.sleep(args.delay)
-            try:
-                body = request_bytes(url, timeout=90)
-            except RuntimeError as exc:
-                failed_downloads += 1
-                print(f"skip {book_id}: {exc}", file=sys.stderr, flush=True)
-                if failed_downloads >= args.max_failed_downloads:
-                    raise RuntimeError("too many failed book downloads; stopping safely")
-                continue
 
-            # Reject mirror error pages and tiny/non-text responses.
+            body = request_bytes(url, timeout=90, retries=1)
             probe = body[:512].lstrip().lower()
             if len(body) < 1024 or probe.startswith((b"<!doctype html", b"<html")):
-                print(f"skip {book_id}: response is not a usable text file", flush=True)
-                continue
+                raise RuntimeError(f"book {book_id} returned unusable text")
 
             destination = RAW / f"pg{book_id}.txt"
             destination.write_bytes(body)
@@ -265,7 +254,7 @@ def download_more(args: argparse.Namespace) -> dict[int, dict[str, str]]:
             newly_downloaded += 1
 
             authors = "; ".join(
-                str(author.get("name", "")) for author in (book.get("authors") or [])
+                str(a.get("name", "")) for a in (book.get("authors") or [])
             )
             manifest[book_id] = {
                 "id": str(book_id),
@@ -276,9 +265,7 @@ def download_more(args: argparse.Namespace) -> dict[int, dict[str, str]]:
             }
             print(
                 f"{book_id:>6}  {book.get('title', 'Untitled')[:58]:<58} "
-                f"{len(body):>10,} bytes  "
-                f"({len(known_files):,}/{args.max_books:,} books, "
-                f"{total_bytes / (1024 * 1024):.1f}/{args.target_mb} MiB)",
+                f"{len(body):>10,} bytes",
                 flush=True,
             )
 
@@ -333,42 +320,45 @@ def write_manifest(manifest: dict[int, dict[str, str]], files: list[Path]) -> No
         writer.writerows(rows)
 
 
+
 def build_corpus(files: list[Path]) -> tuple[int, int]:
-    """Clean each downloaded book and stream it into the combined corpus."""
+    """Build atomically so an interrupted build cannot destroy the old corpus."""
     DATA.mkdir(parents=True, exist_ok=True)
+    temporary = OUT.with_name(OUT.name + ".tmp")
     total_chars = 0
     total_bytes = 0
     wrote_any = False
 
-    with OUT.open("w", encoding="utf-8", newline="\n") as output:
-        for path in files:
-            try:
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as output:
+            for path in files:
                 body = clean(path.read_text(encoding="utf-8", errors="replace"))
-            except OSError as exc:
-                print(f"skip unreadable file {path.name}: {exc}", file=sys.stderr)
-                continue
-            if not body:
-                continue
-            if wrote_any:
-                output.write("\n\n")
-            output.write(body)
-            total_chars += len(body)
-            total_bytes += len(body.encode("utf-8"))
-            wrote_any = True
-
-        if OLD.exists():
-            old = OLD.read_text(encoding="utf-8", errors="replace").strip()
-            if old:
+                if not body:
+                    continue
                 if wrote_any:
                     output.write("\n\n")
-                output.write(old)
-                total_chars += len(old)
-                total_bytes += len(old.encode("utf-8"))
+                output.write(body)
+                total_chars += len(body)
+                total_bytes += len(body.encode("utf-8"))
                 wrote_any = True
 
-        output.write("\n")
+            if OLD.exists():
+                old = OLD.read_text(encoding="utf-8", errors="replace").strip()
+                if old:
+                    if wrote_any:
+                        output.write("\n\n")
+                    output.write(old)
+                    total_chars += len(old)
+                    total_bytes += len(old.encode("utf-8"))
+                    wrote_any = True
 
-    return total_chars, total_bytes
+            output.write("\n")
+
+        temporary.replace(OUT)
+        return total_chars, total_bytes
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -395,34 +385,67 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+
 def main() -> None:
     args = parse_args()
     RAW.mkdir(parents=True, exist_ok=True)
-
-    # Preserve the original curated seed set if any seed files are missing.
-    # The archive already contains these files, while fresh GitHub clones can
-    # download them through the normal catalog selection below.
-    for book_id, title in SEED_BOOKS.items():
-        path = RAW / f"pg{book_id}.txt"
-        if not path.exists():
-            print(f"seed missing: {book_id} {title} (will be filled by catalog if eligible)")
-
     manifest = load_existing_manifest()
+
     if not args.skip_download:
-        manifest.update(download_seed_books(args))
-        write_manifest(manifest, raw_book_files())
-    manifest.update(download_more(args))
+        try:
+            manifest.update(download_seed_books(args))
+            manifest.update(download_more(args))
+        except Exception as exc:
+            print(
+                f"WARNING: corpus download stopped: {exc}\n"
+                "Continuing with already available books and cached corpus.",
+                file=sys.stderr,
+                flush=True,
+            )
+
     available_files = raw_book_files()
     files = select_raw_files(available_files, args.max_books, args.target_mb)
-    write_manifest(manifest, files)
-    chars, size = build_corpus(files)
 
+    try:
+        write_manifest(manifest, files)
+    except Exception as exc:
+        print(f"WARNING: manifest update skipped: {exc}", file=sys.stderr)
+
+    try:
+        if files or OLD.exists():
+            chars, size = build_corpus(files)
+        elif OUT.exists() and OUT.stat().st_size:
+            size = OUT.stat().st_size
+            chars = len(OUT.read_text(encoding="utf-8", errors="replace"))
+        else:
+            raise RuntimeError("no downloaded books or existing corpus")
+
+    except Exception as exc:
+        print(
+            f"WARNING: corpus assembly failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        if OUT.exists() and OUT.stat().st_size:
+            print("Keeping the previous corpus.", flush=True)
+        elif OLD.exists() and OLD.stat().st_size:
+            print("Falling back to the original corpus.txt.", flush=True)
+            OUT.write_bytes(OLD.read_bytes())
+        else:
+            raise SystemExit("No usable corpus is available.")
+
+    if not OUT.exists() or OUT.stat().st_size == 0:
+        if OLD.exists() and OLD.stat().st_size:
+            OUT.write_bytes(OLD.read_bytes())
+        else:
+            raise SystemExit("No usable training corpus was produced.")
+
+    size = OUT.stat().st_size
     print(f"\nmanifest: {MANIFEST}")
     print(f"available cached books: {len(available_files):,}")
     print(f"selected books: {len(files):,}")
-    print(f"wrote {OUT}: {size:,} UTF-8 bytes ({size / (1024 * 1024):.1f} MiB), {chars:,} characters")
-    if size == 0:
-        raise SystemExit("corpus is empty; no training data was produced")
+    print(f"using {OUT}: {size:,} bytes ({size / (1024 * 1024):.1f} MiB)")
 
 
 if __name__ == "__main__":
